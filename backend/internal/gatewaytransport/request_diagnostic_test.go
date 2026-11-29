@@ -38,7 +38,15 @@ func TestGatewayNativeRequestDiagnosticHTTP(t *testing.T) {
 	var output, diagnostics bytes.Buffer
 	child.Stdout, child.Stderr = &output, &diagnostics
 	require.NoError(t, child.Run(), "child stdout: %s; stderr: %s", output.String(), diagnostics.String())
-	lines := bytes.Split(bytes.TrimSpace(diagnostics.Bytes()), []byte("\n"))
+	var lines [][]byte
+	for _, line := range bytes.Split(bytes.TrimSpace(diagnostics.Bytes()), []byte("\n")) {
+		var event struct {
+			Event string `json:"event"`
+		}
+		if json.Unmarshal(line, &event) == nil && event.Event == "gateway_native_response_failure" {
+			lines = append(lines, line)
+		}
+	}
 	require.Len(t, lines, 3, "each admitted request emits one diagnostic")
 	expected := []string{
 		`{"event":"gateway_native_response_failure","phase":"http_status","request_ref":"_request:502.2","http_status":502}`,
@@ -183,12 +191,15 @@ func gatewayNativeNVIDIARequestDiagnosticHTTP(t *testing.T) {
 	}
 	defer local.CloseIdleConnections()
 	h, server, admits, proofs := ownerIngressFixture(t, http.NotFoundHandler(), func(cfg *Config, repo *ownerFixtureRepo) {
-		cfg.Profile.Profile = service.GatewayNVIDIABuildChatProfile
-		cfg.Profile.BaseURL = service.GatewayNVIDIABuildBaseURL
-		cfg.Profile.Model = service.GatewayNVIDIABuildAnchorModel
-		repo.row.Credentials["base_url"] = cfg.Profile.BaseURL
-		repo.row.Extra[service.GatewayProfileExtraKey] = cfg.Profile.Profile
-		repo.row.Extra[service.GatewayModelExtraKey] = cfg.Profile.Model
+		// The primary MiMo mount remains required; NVIDIA is its independent tuple.
+		nvidia := cfg.Profile
+		nvidia.Profile = service.GatewayNVIDIABuildChatProfile
+		nvidia.BaseURL = service.GatewayNVIDIABuildBaseURL
+		nvidia.Model = service.GatewayNVIDIABuildAnchorModel
+		cfg.NVIDIA = &nvidia
+		repo.row.Credentials["base_url"] = nvidia.BaseURL
+		repo.row.Extra[service.GatewayProfileExtraKey] = nvidia.Profile
+		repo.row.Extra[service.GatewayModelExtraKey] = nvidia.Model
 		repo.row.Extra["openai_responses_mode"] = "force_chat_completions"
 		repo.row.Extra["openai_passthrough"] = false
 		upstream, err := service.NewGatewayNativeLifetimeUpstream(&ownerFixtureHTTP{client: &http.Client{Transport: local}})
@@ -197,11 +208,13 @@ func gatewayNativeNVIDIARequestDiagnosticHTTP(t *testing.T) {
 			&config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
 			nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, nil, nil, nil, nil)
 	})
+	profile, configured := h.NVIDIAProfile()
+	require.True(t, configured)
 	input := ownerRequest()
 	input.RequestRef = "nvidia-request-429"
-	input.Admission.ProfileID = h.cfg.Profile.Profile
-	input.Descriptor.Profile, input.Descriptor.BaseURL, input.Descriptor.Model = h.cfg.Profile.Profile, h.cfg.Profile.BaseURL, h.cfg.Profile.Model
-	input.Payload = json.RawMessage(`{"model":"` + h.cfg.Profile.Model + `","input":"` + requestDiagnosticPrivate + `","store":false,"stream":true,"service_tier":"default"}`)
+	input.Admission.ProfileID = profile.Profile
+	input.Descriptor.Profile, input.Descriptor.BaseURL, input.Descriptor.Model = profile.Profile, profile.BaseURL, profile.Model
+	input.Payload = json.RawMessage(`{"model":"` + profile.Model + `","input":"` + requestDiagnosticPrivate + `","store":false,"stream":true,"service_tier":"default"}`)
 	result := ownerPOST(server.Client(), server.URL, "", fixtureExecutionToken, input)
 	require.NoError(t, result.err)
 	require.Equal(t, http.StatusBadGateway, result.code)
