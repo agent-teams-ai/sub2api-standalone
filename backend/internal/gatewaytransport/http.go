@@ -212,6 +212,7 @@ func (h *Handler) serveRequest(raw http.ResponseWriter, r *http.Request, peer Pe
 		h.seal(e)
 		return
 	}
+	ctx = service.WithGatewayNativeRequestReference(ctx, input.RequestRef)
 	ctx = service.WithGatewayNativeCustody(ctx, h.cfg.Custody)
 	ctx = service.WithGatewayNativeUsageObserver(ctx, func(usage service.GatewayNativeUsage) {
 		h.mu.Lock()

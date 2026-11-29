@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,7 +24,15 @@ import (
 // non-2xx with the same bare 502 and logged nothing. The status now reaches
 // the Gateway as the existing http_status phase. The answer to the caller and
 // the effect stay exactly as before, and no provider bytes are reported.
-func TestGatewayNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
+func TestGatewayNativeNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
+	// Isolate the existing stderr capture from other concurrently running tests.
+	if os.Getenv("RR_NATIVE_NVIDIA_DIAGNOSTIC_CHILD") != "1" {
+		child := exec.Command(os.Args[0], "-test.run=^TestGatewayNativeNVIDIABuildChatUpstreamStatusDiagnostic$", "-test.timeout=30s")
+		child.Env = append(os.Environ(), "RR_NATIVE_NVIDIA_DIAGNOSTIC_CHILD=1")
+		output, err := child.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
 	gin.SetMode(gin.TestMode)
 	a := &Account{
 		ID:        18,
@@ -52,6 +62,7 @@ func TestGatewayNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
 		name     string
 		upstream *nativeDiagnosticHTTP
 		line     string
+		ref      string
 		// A transport failure returns the sentinel before any byte is written;
 		// the native handler turns it into the same bare 502 as before.
 		bridgeWrites502 bool
@@ -74,6 +85,23 @@ func TestGatewayNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
 			bridgeWrites502: true,
 		})
 	}
+	for i, ref := range []string{"_request:valid.1", strings.Repeat("r", 128), "PRIVATE/path", strings.Repeat("r", 129), "PRIVATE\nSENTINEL", "é"} {
+		suffix := ""
+		if i < 2 {
+			suffix = `,"request_ref":` + strconv.Quote(ref)
+		}
+		cases = append(cases, diagnosticCase{
+			name: "reference-" + strconv.Itoa(i),
+			ref:  ref,
+			upstream: &nativeDiagnosticHTTP{response: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Gateway-Request-Ref": []string{"PRIVATE_PROVIDER_REFERENCE"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"provider-secret-text"}}`)),
+			}},
+			line:            `{"event":"gateway_native_response_failure","phase":"http_status","http_status":429` + suffix + "}",
+			bridgeWrites502: true,
+		})
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := tc.upstream
@@ -88,7 +116,11 @@ func TestGatewayNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
 			raw := captureGatewayAdmissionDiagnostic(t, func() {
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/private/native/v1/responses", bytes.NewReader(payload))
-				_, entered, forwardErr = svc.ForwardGatewayRoute(nativeFixtureContext(t, context.Background()), c, route, payload)
+				ctx := nativeFixtureContext(t, context.Background())
+				if tc.ref != "" {
+					ctx = WithGatewayNativeRequestReference(ctx, tc.ref)
+				}
+				_, entered, forwardErr = svc.ForwardGatewayRoute(ctx, c, route, payload)
 			})
 			require.True(t, entered)
 			require.ErrorIs(t, forwardErr, ErrGatewayNativeEffectUnknown)
@@ -103,6 +135,7 @@ func TestGatewayNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
 			require.JSONEq(t, tc.line, string(bytes.TrimSpace(raw)))
 			require.NotContains(t, string(raw), "provider-secret-text")
 			require.NotContains(t, string(raw), "nvidia-synthetic-credential")
+			require.NotContains(t, string(raw), "PRIVATE")
 		})
 	}
 }

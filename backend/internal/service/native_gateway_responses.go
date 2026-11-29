@@ -629,9 +629,9 @@ func (s *OpenAIGatewayService) forwardGatewayNativeResponses(ctx context.Context
 		request.Header.Set("Accept", "text/event-stream")
 	}
 	// This seam has no effect on return identity, dispatch or settlement. Only
-	// bounded status and static phases reach the private process stderr channel.
-	// It works without initializing the general logger and leaves readiness on
-	// stdout intact. Never include context fields, headers, bodies or error text.
+	// the validated private request reference and closed diagnostic facts reach
+	// process stderr. This needs no general logger and leaves stdout readiness
+	// intact. Never include arbitrary context, headers, bodies or error text.
 	transport := &gatewayNativeTransportObservation{}
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), transport.trace()))
 	var transportError error
@@ -651,6 +651,7 @@ func (s *OpenAIGatewayService) forwardGatewayNativeResponses(ctx context.Context
 			RateLimit               *gatewayNativeRateLimitDiagnostic `json:"rate_limit,omitempty"`
 			Event                   string                            `json:"event"`
 			Phase                   gatewayNativeResponseFailurePhase `json:"phase"`
+			RequestRef              string                            `json:"request_ref,omitempty"`
 			HTTPStatus              int                               `json:"http_status,omitempty"`
 			TransportErrorReason    string                            `json:"transport_error_reason,omitempty"`
 			UpstreamConnection      string                            `json:"upstream_connection,omitempty"`
@@ -664,7 +665,7 @@ func (s *OpenAIGatewayService) forwardGatewayNativeResponses(ctx context.Context
 			UpstreamMediaCategory   string                            `json:"upstream_media_category,omitempty"`
 			UpstreamBodyShape       string                            `json:"upstream_body_shape,omitempty"`
 			UpstreamBodyPrefix      string                            `json:"upstream_body_prefix,omitempty"`
-		}{RateLimit: rateLimit, Event: "gateway_native_response_failure", Phase: phase, ProviderErrorCategory: providerErrorCategory, ProviderErrorShape: providerErrorShape, ProviderErrorParameter: providerErrorParameter}
+		}{RateLimit: rateLimit, Event: "gateway_native_response_failure", Phase: phase, RequestRef: gatewayNativeRequestReference(ctx), ProviderErrorCategory: providerErrorCategory, ProviderErrorShape: providerErrorShape, ProviderErrorParameter: providerErrorParameter}
 		if phase == gatewayNativeFailureTransport {
 			event.TransportErrorReason = gatewayNativeTransportErrorReason(transportError)
 			event.UpstreamConnection = transport.connectionKind()

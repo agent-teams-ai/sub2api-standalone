@@ -215,8 +215,8 @@ func gatewayNativeLegacyFailureWithReason(ctx context.Context, phase gatewayNati
 }
 
 // The bridge answers every non-2xx Chat response with the same bare 502.
-// Only the integer status leaves the process, the same http_status phase the
-// Responses path reports; never the body, headers or provider text.
+// Status and the trusted request reference use the same diagnostic fields as
+// Responses; never include provider bodies, headers or error text.
 func gatewayNativeLegacyHTTPStatusFailure(ctx context.Context, status int) error {
 	return gatewayNativeLegacyFailureLine(ctx, gatewayNativeFailureHTTP, "", status)
 }
@@ -234,9 +234,10 @@ func gatewayNativeLegacyFailureLine(ctx context.Context, phase gatewayNativeResp
 	line, _ := json.Marshal(struct {
 		Event           string                            `json:"event"`
 		Phase           gatewayNativeResponseFailurePhase `json:"phase"`
+		RequestRef      string                            `json:"request_ref,omitempty"`
 		HTTPStatus      int                               `json:"http_status,omitempty"`
 		ReadErrorReason string                            `json:"read_error_reason,omitempty"`
-	}{"gateway_native_response_failure", phase, status, readErrorReason})
+	}{"gateway_native_response_failure", phase, gatewayNativeRequestReference(ctx), status, readErrorReason})
 	_, _ = fmt.Fprintln(os.Stderr, string(line))
 	return ErrGatewayNativeEffectUnknown
 }
