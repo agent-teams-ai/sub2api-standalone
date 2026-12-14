@@ -82,9 +82,12 @@ class UpgradeComparatorTest(unittest.TestCase):
     def test_runtime_global_and_transitive_defaults_are_rejected(self):
         path = self.head / 'Dockerfile'
         original = path.read_text()
+        go_arg = next(line for line in original.splitlines() if line.startswith('ARG GOLANG_IMAGE='))
         for old, new in [('alpine:3.21', 'alpine:3.22'), ('postgres:18-alpine', 'postgres:19-alpine'),
-                         ('golang:1.27.4-alpine', 'golang:1.27.5-alpine')]:
+                         (go_arg, go_arg + '-fixture-mismatch')]:
             with self.subTest(old=old):
+                self.assertEqual(original.count(old), 1)
+                self.assertNotEqual(old, new)
                 path.write_text(original.replace(old, new))
                 with self.assertRaisesRegex(ValueError, 'global runtime ARG differs'):
                     self.verify()
