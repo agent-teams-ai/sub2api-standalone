@@ -12,7 +12,9 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 
 
 RUNTIME_START = 'FROM ${POSTGRES_IMAGE} AS pg-client\n'
@@ -98,6 +100,60 @@ def tracked_input(root, revision, path):
     return {'mode': mode, 'kind': kind, 'gitObject': digest}
 
 
+def owning_go_pin(root):
+    pins = re.findall(r'^go ([0-9]+\.[0-9]+\.[0-9]+)$', (root / 'backend/go.mod').read_text(), re.MULTILINE)
+    if len(pins) != 1:
+        raise ValueError('backend does not declare one exact owning Go pin')
+    return pins[0]
+
+
+def verify_go_builder_transition(base, head, runtime, old_args, new_args):
+    old_pin, new_pin = owning_go_pin(base), owning_go_pin(head)
+    old_parts, new_parts = tuple(map(int, old_pin.split('.'))), tuple(map(int, new_pin.split('.')))
+    if (old_args.get('GOLANG_IMAGE') != f'golang:{old_pin}-alpine'
+            or new_args.get('GOLANG_IMAGE') != f'golang:{new_pin}-alpine'
+            or old_parts[:2] != new_parts[:2] or old_parts[2] >= new_parts[2]
+            or 'GOLANG_IMAGE' in variables(runtime)
+            or any('GOLANG_IMAGE' in variables(value) for args in (old_args, new_args)
+                   for name, value in args.items() if name != 'GOLANG_IMAGE')):
+        raise ValueError('inherited global runtime ARG differs: GOLANG_IMAGE')
+    return {'baseGo': 'go' + old_pin, 'headGo': 'go' + new_pin,
+            'baseImage': old_args['GOLANG_IMAGE'], 'headImage': new_args['GOLANG_IMAGE']}
+
+
+def resource_manifest(root):
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError('runtime resource directory is absent or not a regular directory')
+    entries = {}
+    for path in sorted(root.rglob('*')):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            entry = {'mode': stat.S_IMODE(mode), 'kind': 'directory'}
+        elif stat.S_ISREG(mode):
+            entry = {'mode': stat.S_IMODE(mode), 'kind': 'file', 'sha256': sha256(path)}
+        else:
+            raise ValueError('runtime resource is not a regular file or directory')
+        entries[path.relative_to(root).as_posix()] = entry
+    if not entries:
+        raise ValueError('runtime resource directory is empty')
+    return entries
+
+
+def verify_transition_resources(head, image_id):
+    expected = resource_manifest(head / 'backend/resources')
+    with tempfile.TemporaryDirectory(prefix='upgrade-runtime-resources-') as directory:
+        output = Path(directory) / 'resources'
+        container = command(['docker', 'create', '--entrypoint', '/bin/true', image_id])
+        try:
+            command(['docker', 'cp', f'{container}:/app/resources', str(output)])
+            actual = resource_manifest(output)
+            if actual != expected:
+                raise ValueError('Go builder transition changed copied runtime resources')
+        finally:
+            command(['docker', 'rm', container])
+    return hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+
+
 def verify_runtime(base, head, base_sha, head_sha):
     old_runtime, old_backend_stage, old_args = runtime_source(base)
     new_runtime, new_backend_stage, new_args = runtime_source(head)
@@ -107,12 +163,20 @@ def verify_runtime(base, head, base_sha, head_sha):
         raise ValueError('inherited backend resource preparation differs')
     pending = variables(old_runtime + old_backend_stage) & (old_args.keys() | new_args.keys())
     args = {}
+    go_transition = None
     while pending:
         name = pending.pop()
         if name in args:
             continue
-        if name not in old_args or name not in new_args or old_args[name] != new_args[name]:
+        if name not in old_args or name not in new_args:
             raise ValueError('inherited global runtime ARG differs: ' + name)
+        if old_args[name] != new_args[name]:
+            if name != 'GOLANG_IMAGE':
+                raise ValueError('inherited global runtime ARG differs: ' + name)
+            # The historical binary uses its own Go pin. A builder-only patch
+            # change additionally requires a byte/mode comparison of the actual
+            # reused image's resources before any historical build or execution.
+            go_transition = verify_go_builder_transition(base, head, old_runtime, old_args, new_args)
         args[name] = old_args[name]
         references = variables(args[name])
         if references - old_args.keys() or references - new_args.keys():
@@ -162,9 +226,12 @@ def verify_runtime(base, head, base_sha, head_sha):
             raise ValueError('Docker context filtering differs: ' + path)
         if old:
             inputs[path] = tracked_input(base, base_sha, path)
-    return {'runtimeSHA256': hashlib.sha256(old_runtime.encode()).hexdigest(),
-            'backendResourceStageSHA256': hashlib.sha256(old_backend_stage.encode()).hexdigest(),
-            'globalRuntimeArgs': args, 'copiedInputs': inputs}
+    evidence = {'runtimeSHA256': hashlib.sha256(old_runtime.encode()).hexdigest(),
+                'backendResourceStageSHA256': hashlib.sha256(old_backend_stage.encode()).hexdigest(),
+                'globalRuntimeArgs': args, 'copiedInputs': inputs}
+    if go_transition is not None:
+        evidence['goBuilderTransition'] = go_transition
+    return evidence
 
 
 def verify_make_target(base):
@@ -218,15 +285,20 @@ def prepare(args):
         raise ValueError('historical comparator requires a distinct base commit')
     equivalence = verify_runtime(base, head, args.base_sha, args.head_sha)
     verify_make_target(base)
-    go_directive = re.search(r'^go ([0-9]+\.[0-9]+\.[0-9]+)$', (base / 'backend/go.mod').read_text(), re.MULTILINE)
-    if not go_directive:
-        raise ValueError('historical backend does not declare an exact owning Go pin')
-    required_go = 'go' + go_directive.group(1)
+    required_go = 'go' + owning_go_pin(base)
     env = {**os.environ, 'GOTOOLCHAIN': 'local', 'GOFLAGS': '-mod=readonly -buildvcs=true',
            'GOPROXY': 'https://proxy.golang.org,direct', 'GOSUMDB': 'sum.golang.org'}
-    if command(['go', 'env', 'GOVERSION'], env=env) != required_go:
-        raise ValueError('installed Go does not match the historical owning pin')
     image = verify_runtime_image(json.loads(command(['docker', 'image', 'inspect', args.image])))
+    transition = equivalence.get('goBuilderTransition')
+    if transition is not None:
+        if command(['go', 'env', 'GOVERSION'], env=env) != transition['headGo']:
+            raise ValueError('installed Go does not match the head owning pin')
+        transition['resourceManifestSHA256'] = verify_transition_resources(head, image['Id'])
+        # Go selects this exact toolchain (no +auto fallback); a downloaded
+        # toolchain is verified through the explicit public checksum database.
+        env['GOTOOLCHAIN'] = required_go
+    if command(['go', 'env', 'GOVERSION'], env=env) != required_go:
+        raise ValueError('selected Go does not match the historical owning pin')
     head_version = command(['docker', 'run', '--rm', '--entrypoint', '/app/sub2api', image['Id'], '--version'])
     verify_version(head_version, args.head_sha)
     if output.is_relative_to(base) or output.is_relative_to(head) or any(c in str(output) for c in ',\n\r'):

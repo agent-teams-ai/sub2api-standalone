@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -96,6 +97,63 @@ class UpgradeComparatorTest(unittest.TestCase):
                 f'ARG RUNTIME_VERSION={version}\nARG ALPINE_IMAGE=alpine:${{RUNTIME_VERSION}}'))
         with self.assertRaisesRegex(ValueError, 'RUNTIME_VERSION'):
             self.verify()
+
+    def test_owning_go_patch_transition_requires_exact_pins_and_unchanged_runtime(self):
+        docker = (self.head / 'Dockerfile').read_text()
+        go_arg = next(line for line in docker.splitlines() if line.startswith('ARG GOLANG_IMAGE='))
+        old_arg = 'ARG GOLANG_IMAGE=golang:1.27.4-alpine'
+        new_arg = 'ARG GOLANG_IMAGE=golang:1.27.5-alpine'
+        for root, arg, pin in [(self.base, old_arg, '1.27.4'), (self.head, new_arg, '1.27.5')]:
+            (root / 'Dockerfile').write_text(docker.replace(go_arg, arg))
+            (root / 'backend/go.mod').write_text(f'module example.com/fixture\n\ngo {pin}\n')
+            self.commit(root)
+        self.base_sha = self.git(self.base, 'rev-parse', 'HEAD')
+        evidence = self.verify()
+        self.assertEqual(evidence['goBuilderTransition'], {
+            'baseGo': 'go1.27.4', 'headGo': 'go1.27.5',
+            'baseImage': 'golang:1.27.4-alpine', 'headImage': 'golang:1.27.5-alpine'})
+        for invalid in ['1.27.6', '1.28.0', '1.27.3']:
+            with self.subTest(invalid=invalid):
+                (self.head / 'backend/go.mod').write_text(f'module example.com/fixture\n\ngo {invalid}\n')
+                with self.assertRaisesRegex(ValueError, 'GOLANG_IMAGE'):
+                    self.verify()
+        (self.head / 'backend/go.mod').write_text('module example.com/fixture\n\ngo 1.27.5\n')
+        (self.head / 'Dockerfile').write_text(docker.replace(go_arg, new_arg).replace('EXPOSE 8080', 'EXPOSE 8081'))
+        with self.assertRaisesRegex(ValueError, 'runtime Docker stages'):
+            self.verify()
+
+    def test_go_builder_transition_checks_actual_image_resources_and_cleans_up(self):
+        source = self.head / 'backend/resources'
+        calls = []
+        image_id = 'sha256:' + 'a' * 64
+        for mutation in ['none', 'bytes', 'mode', 'extra', 'symlink']:
+            with self.subTest(mutation=mutation):
+                calls.clear()
+                def docker(args):
+                    calls.append(args)
+                    if args[1] == 'create':
+                        self.assertEqual(args[-1], image_id)
+                        return 'resource-container'
+                    if args[1] == 'cp':
+                        output = Path(args[-1])
+                        self.assertEqual(args[2], 'resource-container:/app/resources')
+                        shutil.copytree(source, output)
+                        if mutation == 'bytes':
+                            (output / 'data.json').write_text('changed')
+                        elif mutation == 'mode':
+                            (output / 'data.json').chmod(0o755)
+                        elif mutation == 'extra':
+                            (output / 'extra').mkdir()
+                        elif mutation == 'symlink':
+                            (output / 'link').symlink_to('data.json')
+                with patch.object(comparator, 'command', side_effect=docker):
+                    if mutation == 'none':
+                        self.assertRegex(comparator.verify_transition_resources(self.head, image_id), r'^[0-9a-f]{64}$')
+                    else:
+                        with self.assertRaises(ValueError):
+                            comparator.verify_transition_resources(self.head, image_id)
+                self.assertEqual([args[1] for args in calls], ['create', 'cp', 'rm'])
+                self.assertEqual(calls[-1], ['docker', 'rm', 'resource-container'])
 
     def test_changed_entrypoint_resources_and_context_filter_are_rejected(self):
         for path in ['deploy/docker-entrypoint.sh', 'backend/resources/data.json', '.dockerignore']:

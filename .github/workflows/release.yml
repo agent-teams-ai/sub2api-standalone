@@ -137,7 +137,12 @@ jobs:
           check-latest: false
           cache: false
       - name: Verify Go version
-        run: go version | grep -q 'go1.27.5'
+        run: |
+          set -euo pipefail
+          expected="$(awk '$1 == "go" { print $2 }' backend/go.mod)"
+          [[ "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          actual="$(GOTOOLCHAIN=local go env GOVERSION)"
+          test "$actual" = "go$expected"
       - name: Restore target-specific Go cache
         id: go-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
