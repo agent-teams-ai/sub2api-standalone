@@ -29,6 +29,14 @@ def command(args, *, cwd=None, env=None):
     return subprocess.check_output(args, cwd=cwd, env=env, text=True, stderr=subprocess.STDOUT).strip()
 
 
+def verify_go_version(root, env, required, message):
+    # A cold toolchain download writes progress to stderr, not GOVERSION.
+    # Keep diagnostics visible without including them in the exact pin check.
+    actual = subprocess.check_output(['go', 'env', 'GOVERSION'], cwd=root, env=env, text=True).strip()
+    if actual != required:
+        raise ValueError(message)
+
+
 def git(root, *args):
     return command(['git', '-C', str(root), *args])
 
@@ -291,14 +299,14 @@ def prepare(args):
     image = verify_runtime_image(json.loads(command(['docker', 'image', 'inspect', args.image])))
     transition = equivalence.get('goBuilderTransition')
     if transition is not None:
-        if command(['go', 'env', 'GOVERSION'], env=env) != transition['headGo']:
-            raise ValueError('installed Go does not match the head owning pin')
+        verify_go_version(head / 'backend', env, transition['headGo'],
+                          'installed Go does not match the head owning pin')
         transition['resourceManifestSHA256'] = verify_transition_resources(head, image['Id'])
         # Go selects this exact toolchain (no +auto fallback); a downloaded
         # toolchain is verified through the explicit public checksum database.
         env['GOTOOLCHAIN'] = required_go
-    if command(['go', 'env', 'GOVERSION'], env=env) != required_go:
-        raise ValueError('selected Go does not match the historical owning pin')
+    verify_go_version(base / 'backend', env, required_go,
+                      'selected Go does not match the historical owning pin')
     head_version = command(['docker', 'run', '--rm', '--entrypoint', '/app/sub2api', image['Id'], '--version'])
     verify_version(head_version, args.head_sha)
     if output.is_relative_to(base) or output.is_relative_to(head) or any(c in str(output) for c in ',\n\r'):

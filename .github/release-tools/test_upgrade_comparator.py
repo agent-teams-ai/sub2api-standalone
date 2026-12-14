@@ -122,6 +122,27 @@ class UpgradeComparatorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'runtime Docker stages'):
             self.verify()
 
+    def test_cold_toolchain_progress_does_not_change_exact_go_pin(self):
+        fake_bin = self.directory / 'go-bin'
+        fake_bin.mkdir()
+        go = fake_bin / 'go'
+        go.write_text('#!/bin/sh\n'
+                      '[ "$*" = "env GOVERSION" ] || exit 9\n'
+                      '[ "$PWD" = "$EXPECTED_CWD" ] || exit 9\n'
+                      'printf "go: downloading go1.27.4 (linux/amd64)\\n" >&2\n'
+                      'printf "%s\\n" "$GOTOOLCHAIN"\n'
+                      'exit "${GO_FIXTURE_EXIT:-0}"\n')
+        go.chmod(0o755)
+        backend = self.base / 'backend'
+        env = {**os.environ, 'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'],
+               'EXPECTED_CWD': str(backend), 'GOTOOLCHAIN': 'go1.27.4', 'GO_FIXTURE_EXIT': '0'}
+        comparator.verify_go_version(backend, env, 'go1.27.4', 'wrong toolchain')
+        with self.assertRaisesRegex(ValueError, 'wrong toolchain'):
+            comparator.verify_go_version(backend, env, 'go1.27.5', 'wrong toolchain')
+        with self.assertRaises(subprocess.CalledProcessError):
+            comparator.verify_go_version(backend, {**env, 'GO_FIXTURE_EXIT': '1'},
+                                         'go1.27.4', 'wrong toolchain')
+
     def test_go_builder_transition_checks_actual_image_resources_and_cleans_up(self):
         source = self.head / 'backend/resources'
         calls = []
