@@ -1,0 +1,103 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// The rejection line must say what the provider refused without carrying any
+// request value, prompt, credential or free provider text.
+func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
+	const prompt = "PRIVATE_PROMPT_SENTINEL"
+	const secret = "sk-or-v1-0123456789abcdef0123456789abcdef"
+	const nvidiaKey = "nvapi-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+	a := &Account{
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": secret},
+		Extra:       map[string]any{GatewayProfileExtraKey: GatewayOpenRouterResponsesProfile},
+	}
+	request := []byte(`{"model":"meta-llama/llama-3.3-70b-instruct:free","input":[{"role":"user","content":"` + prompt + `"}],` +
+		`"instructions":"` + prompt + `","stream":true,"tools":[{"type":"function","name":"` + prompt + `"},{"type":"function","name":"b"}],` +
+		`"reasoning":{"effort":"high"},"text":{"format":{"type":"json_schema"}},"metadata":{"k":"` + secret + `"},"` + prompt + `_field":1,` +
+		`"bad key \"x":1}`)
+	ctx := WithGatewayNativeRequestReference(context.Background(), "_request:diag.1")
+
+	decode := func(t *testing.T, line []byte) map[string]any {
+		t.Helper()
+		require.NotNil(t, line)
+		require.Less(t, len(line), 4096, "the Gateway drops stderr records above 4096 bytes")
+		for _, private := range []string{prompt, secret, nvidiaKey, "Authorization", "high", "json_schema"} {
+			require.NotContains(t, string(line), private)
+		}
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(line, &event))
+		return event
+	}
+
+	t.Run("public error identifiers and request shape", func(t *testing.T) {
+		errorBody := []byte(`{"error":{"code":400,"type":"invalid_request_error","param":"tools[0].name","message":"Invalid value for tools: unsupported schema","metadata":{"provider_name":"DeepInfra","raw":"` + prompt + `"}}}`)
+		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "meta-llama/llama-3.3-70b-instruct:free", 400, request, errorBody, ""))
+		require.Equal(t, gatewayNativeRejectionEvent, event["event"])
+		require.Equal(t, "_request:diag.1", event["request_ref"])
+		require.Equal(t, GatewayOpenRouterResponsesProfile, event["provider"])
+		require.Equal(t, "meta-llama/llama-3.3-70b-instruct:free", event["upstream_model"])
+		require.Equal(t, "responses", event["endpoint_kind"])
+		require.EqualValues(t, 400, event["http_status"])
+		require.Equal(t, "invalid_request_error", event["provider_error_type"])
+		require.Equal(t, "400", event["provider_error_code"])
+		require.Equal(t, "redacted", event["provider_error_param"], "brackets are outside the identifier whitelist")
+		require.Equal(t, "Invalid value for tools: unsupported schema", event["provider_error_message"])
+		require.Equal(t, "DeepInfra", event["provider_error_upstream_name"])
+		require.Equal(t, []any{"input", "instructions", "metadata", "model", "other", "reasoning", "stream", "text", "tools"}, event["request_fields"])
+		require.Equal(t, true, event["tools_present"])
+		require.EqualValues(t, 2, event["tools_count"])
+		require.Equal(t, true, event["stream"])
+		require.EqualValues(t, len(request), event["request_bytes"])
+		require.Equal(t, true, event["reasoning_present"])
+		require.Equal(t, true, event["response_format_present"])
+	})
+
+	t.Run("unsafe provider text is dropped or redacted", func(t *testing.T) {
+		for _, errorBody := range []string{
+			`{"error":{"message":"Prompt was: {\"content\":\"` + prompt + `\"}","code":"` + secret + `","type":"` + prompt + ` with spaces"}}`,
+			`{"error":{"message":"invalid key ` + nvidiaKey + `","param":"` + strings.Repeat("a", 121) + `"}}`,
+			`{"error":{"message":"rejected \"` + prompt + `\" because it is unsafe?"}}`,
+			`{"error":{"message":"line one\n` + prompt + `"}}`,
+			`{"detail":"Bearer ` + secret + `"}`,
+			"<html>" + prompt + "</html>",
+		} {
+			line := gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointChatCompletions, "model", 422, request, []byte(errorBody), "")
+			event := decode(t, line)
+			require.NotContains(t, event, "provider_error_message")
+			for _, field := range []string{"provider_error_type", "provider_error_code", "provider_error_param"} {
+				if value, ok := event[field]; ok {
+					require.Equal(t, "redacted", value)
+				}
+			}
+		}
+	})
+
+	t.Run("echoed values inside a plain sentence are masked", func(t *testing.T) {
+		errorBody := []byte(`{"error":{"message":"Unsupported parameter: 'prompt_cache_retention'. ` + prompt + ` MiMo model x9z rejected"}}`)
+		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, errorBody, ""))
+		require.Equal(t, "Unsupported parameter: 'prompt_cache_retention'. * * model * rejected", event["provider_error_message"])
+		event = decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, []byte(`{"error":{"message":"`+prompt+`"}}`), ""))
+		require.NotContains(t, event, "provider_error_message", "a message with no provider wording is dropped")
+	})
+
+	t.Run("long safe message is cut and non-errors emit nothing", func(t *testing.T) {
+		message := strings.Repeat("too many tools in request. ", 20)
+		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointChatCompletions, "model", 503, request, []byte(`{"error":{"message":"`+message+`"}}`), ""))
+		require.LessOrEqual(t, len(event["provider_error_message"].(string)), gatewayNativeRejectionMessageLimit)
+		require.Nil(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 302, request, nil, ""))
+		gzipped := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, []byte(`{"error":{"code":"x"}}`), "gzip"))
+		require.NotContains(t, gzipped, "provider_error_code")
+	})
+}

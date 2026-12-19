@@ -718,6 +718,12 @@ func (s *OpenAIGatewayService) forwardGatewayNativeResponses(ctx context.Context
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		gatewayCodexImportPrepareTaskRecovery(ctx, a, resp)
+		if resp.StatusCode >= 400 && resp.StatusCode <= 599 {
+			var errorBody []byte
+			errorBody, resp.Body = gatewayNativeReadRejectionBody(resp.Body)
+			emitGatewayNativeProviderRejection(ctx, a, gatewayNativeEndpointResponses, gjson.GetBytes(upstreamBody, "model").String(),
+				resp.StatusCode, upstreamBody, errorBody, resp.Header.Get("Content-Encoding"))
+		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			diagnostic := gatewayNativeRateLimitEvidence(resp.Body, resp.Header)
 			rateLimit = &diagnostic

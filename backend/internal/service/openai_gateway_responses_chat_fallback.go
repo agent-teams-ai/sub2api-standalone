@@ -155,6 +155,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletionsWithStartTim
 	defer func() { _ = resp.Body.Close() }()
 
 	if HasGatewayNativeIdentity(account) && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		errorBody, _ := gatewayNativeReadRejectionBody(resp.Body)
+		emitGatewayNativeProviderRejection(ctx, account, gatewayNativeEndpointChatCompletions, upstreamModel,
+			resp.StatusCode, chatBody, errorBody, resp.Header.Get("Content-Encoding"))
 		writeOpenAIResponsesFallbackError(c, http.StatusBadGateway, "native_effect_unknown", "native upstream request failed")
 		return nil, gatewayNativeLegacyHTTPStatusFailure(ctx, resp.StatusCode)
 	}

@@ -132,6 +132,11 @@ func TestGatewayNativeNVIDIABuildChatUpstreamStatusDiagnostic(t *testing.T) {
 			} else {
 				require.Empty(t, rec.Body.String())
 			}
+			status := 0
+			if tc.upstream.response != nil {
+				status = tc.upstream.response.StatusCode
+			}
+			raw = gatewayNativeSplitProviderRejection(t, raw, status, "provider-secret-text", "nvidia-synthetic-credential", "PRIVATE")
 			require.JSONEq(t, tc.line, string(bytes.TrimSpace(raw)))
 			require.NotContains(t, string(raw), "provider-secret-text")
 			require.NotContains(t, string(raw), "nvidia-synthetic-credential")
