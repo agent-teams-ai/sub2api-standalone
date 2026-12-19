@@ -34,9 +34,7 @@ var (
 	gatewayNativeRejectionToken = regexp.MustCompile(`^[A-Za-z0-9_.:/-]+$`)
 	// Plain sentences only: no quotes, braces, angle brackets, backslashes or
 	// control characters, so JSON fragments and markup cannot pass.
-	gatewayNativeRejectionMessage   = regexp.MustCompile(`^[A-Za-z0-9 _.,:;/()'=\[\]-]+$`)
-	gatewayNativeRejectionPlainWord = regexp.MustCompile(`^[A-Za-z][a-z]{0,19}$`)
-	gatewayNativeRejectionNumber    = regexp.MustCompile(`^[0-9]{1,10}$`)
+	gatewayNativeRejectionMessage = regexp.MustCompile(`^[A-Za-z0-9 _.,:;/()'=\[\]-]+$`)
 	// A long uninterrupted alphanumeric run looks like a key, token or opaque id.
 	gatewayNativeRejectionOpaqueRun = regexp.MustCompile(`[A-Za-z0-9]{20,}`)
 	// Well-known credential prefixes at a word start.
@@ -99,10 +97,10 @@ func gatewayNativeSafeToken(value string) string {
 	return value
 }
 
-// gatewayNativeSafeMessage keeps provider wording, never echoed values. The
-// WHOLE message must be a plain sentence; then each word is kept only if it is
-// an ordinary word, a small number or a public request parameter path, and is
-// otherwise masked as "*". The result is cut to a fixed length.
+// gatewayNativeSafeMessage never exports free provider text. The WHOLE message
+// must pass the plain-sentence charset; then each word is kept only if it is a
+// fixed protocol term or a public request parameter path, and every other word
+// (including numbers) is masked as "*". A message with no kept term is dropped.
 func gatewayNativeSafeMessage(value string) string {
 	value = strings.TrimSpace(value)
 	if len(value) > gatewayNativeRejectionBodyLimit || !gatewayNativeRejectionMessage.MatchString(value) || gatewayNativeLooksSecret(value) {
@@ -116,12 +114,17 @@ func gatewayNativeSafeMessage(value string) string {
 			continue
 		}
 		start := strings.Index(word, core)
-		if gatewayNativeRejectionPlainWord.MatchString(core) || gatewayNativeRejectionNumber.MatchString(core) ||
-			gatewayNativeErrorParameterPath.MatchString(core) && gatewayNativeRejectionKnownFields[strings.FieldsFunc(core, func(c rune) bool { return c == '.' || c == '[' })[0]] {
-			kept++
-			continue
+		replacement := "*"
+		if lower := strings.ToLower(core); gatewayNativeRejectionTerms[lower] {
+			replacement = lower
+		} else if gatewayNativeErrorParameterPath.MatchString(core) &&
+			gatewayNativeRejectionKnownFields[strings.FieldsFunc(core, func(c rune) bool { return c == '.' || c == '[' })[0]] {
+			replacement = core
 		}
-		words[i] = word[:start] + "*" + word[start+len(core):]
+		if replacement != "*" {
+			kept++
+		}
+		words[i] = word[:start] + replacement + word[start+len(core):]
 	}
 	if kept == 0 {
 		return ""
@@ -132,6 +135,27 @@ func gatewayNativeSafeMessage(value string) string {
 	}
 	return value
 }
+
+// Fixed protocol vocabulary that may appear in a masked provider message.
+var gatewayNativeRejectionTerms = func() map[string]bool {
+	terms := make(map[string]bool)
+	for _, term := range []string{
+		"invalid", "unsupported", "unknown", "missing", "required", "require", "requires", "parameter", "parameters",
+		"param", "argument", "field", "fields", "property", "value", "type", "format", "schema", "json", "json_schema",
+		"json_object", "not", "allowed", "not_allowed", "supported", "support", "permitted", "expected", "must", "be",
+		"is", "are", "was", "only", "a", "an", "the", "for", "in", "of", "or", "and", "with", "to", "no", "too",
+		"long", "too_long", "large", "many", "exceeds", "exceeded", "maximum", "minimum", "limit", "length", "context",
+		"token", "tokens", "rate", "rate_limit", "quota", "insufficient", "credits", "billing", "model", "models",
+		"provider", "providers", "endpoint", "mode", "tool", "tools", "function", "functions", "tool_choice", "stream",
+		"streaming", "reasoning", "response_format", "structured", "output", "input", "message", "messages", "role",
+		"content", "request", "error", "bad", "server", "internal", "unavailable", "overloaded", "timeout", "busy",
+		"available", "found", "exist", "does", "unauthorized", "forbidden", "authentication", "key", "access",
+		"denied", "disabled", "enabled", "deprecated", "empty", "duplicate", "malformed", "unrecognized",
+	} {
+		terms[term] = true
+	}
+	return terms
+}()
 
 func gatewayNativeLooksSecret(value string) bool {
 	return gatewayNativeRejectionOpaqueRun.MatchString(value) || gatewayNativeRejectionCredential.MatchString(value)

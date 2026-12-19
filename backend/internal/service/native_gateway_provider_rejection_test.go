@@ -53,7 +53,7 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 		require.Equal(t, "invalid_request_error", event["provider_error_type"])
 		require.Equal(t, "400", event["provider_error_code"])
 		require.Equal(t, "redacted", event["provider_error_param"], "brackets are outside the identifier whitelist")
-		require.Equal(t, "Invalid value for tools: unsupported schema", event["provider_error_message"])
+		require.Equal(t, "invalid value for tools: unsupported schema", event["provider_error_message"])
 		require.Equal(t, "DeepInfra", event["provider_error_upstream_name"])
 		require.Equal(t, []any{"input", "instructions", "metadata", "model", "other", "reasoning", "stream", "text", "tools"}, event["request_fields"])
 		require.Equal(t, true, event["tools_present"])
@@ -87,7 +87,14 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 	t.Run("echoed values inside a plain sentence are masked", func(t *testing.T) {
 		errorBody := []byte(`{"error":{"message":"Unsupported parameter: 'prompt_cache_retention'. ` + prompt + ` MiMo model x9z rejected"}}`)
 		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, errorBody, ""))
-		require.Equal(t, "Unsupported parameter: 'prompt_cache_retention'. * * model * rejected", event["provider_error_message"])
+		require.Equal(t, "unsupported parameter: 'prompt_cache_retention'. * * model * *", event["provider_error_message"])
+		// Ordinary lowercase private words and numbers are masked, never exported.
+		event = decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request,
+			[]byte(`{"error":{"message":"please review my secret payroll file 4711 because the model is invalid"}}`), ""))
+		require.Equal(t, "* * * * * * * * the model is invalid", event["provider_error_message"])
+		for _, private := range []string{"please", "review", "secret", "payroll", "file", "4711", "because"} {
+			require.NotContains(t, event["provider_error_message"], private)
+		}
 		event = decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, []byte(`{"error":{"message":"`+prompt+`"}}`), ""))
 		require.NotContains(t, event, "provider_error_message", "a message with no provider wording is dropped")
 	})
