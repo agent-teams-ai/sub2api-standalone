@@ -86,6 +86,13 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 		}
 	})
 
+	t.Run("nvidia cloud function deployment state stays readable", func(t *testing.T) {
+		errorBody := []byte(`{"status":400,"title":"Bad Request","detail":"Function id '87ea0ddc-cff1-4bca-bf8b-3bd98a35ddd0': DEGRADED function cannot be invoked"}`)
+		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, errorBody, ""))
+		require.Equal(t, "function id '*': degraded function cannot be invoked", event["provider_error_message"])
+		require.NotContains(t, event["provider_error_message"], "87ea0ddc")
+	})
+
 	t.Run("echoed values inside a plain sentence are masked", func(t *testing.T) {
 		errorBody := []byte(`{"error":{"message":"Unsupported parameter: 'prompt_cache_retention'. ` + prompt + ` MiMo model x9z rejected"}}`)
 		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, errorBody, ""))
