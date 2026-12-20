@@ -155,6 +155,7 @@ func TestGatewayNativeResponsesFailureDiagnostics(t *testing.T) {
 		require.True(t, life.Snapshot().BodyClosed)
 		raw, err := os.ReadFile(stderr.Name())
 		require.NoError(t, err)
+		raw = gatewayNativeSplitProviderRejection(t, raw, http.StatusBadRequest, sentinel)
 		lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
 		require.Len(t, lines, 2)
 		var shape map[string]any
@@ -308,7 +309,7 @@ func TestGatewayNativeResponsesFailureDiagnostics(t *testing.T) {
 		{name: "http400 schema wrong code", status: 400, phase: "http_status", category: "unknown", shape: "root_error_object", parameter: "other", wire: `{"error":{"code":"private-unrecognized","message":"text.format type 'json_schema' is not supported, only 'text' and 'json_object' are allowed.","param":""}}`},
 		{name: "http400 schema message not exact", status: 400, phase: "http_status", category: "unknown", shape: "root_error_object", parameter: "other", wire: `{"error":{"code":"responses_feature_not_supported","message":"text.format type 'json_schema' is not supported, only 'text' and 'json_object' are allowed. private-unrecognized","param":""}}`},
 		{name: "http400 bound", status: 400, phase: "http_status", category: "body_limit", wire: strings.Repeat(sentinel, 1024)},
-		{name: "http401", status: 401, phase: "http_status", unread: true, wire: sentinel},
+		{name: "http401", status: 401, phase: "http_status", wire: sentinel},
 		{name: "http429", status: 429, phase: "http_status", wire: sentinel},
 		{name: "out of range status", status: 999, phase: "http_status", unread: true, wire: sentinel},
 		{name: "transport", phase: "transport", transportErr: errors.New(sentinel), transportReason: "other"},
@@ -443,6 +444,7 @@ func TestGatewayNativeResponsesFailureDiagnostics(t *testing.T) {
 			if tc.phase == "invalid_content_type" || tc.name == "invalid content type JSON deadline" || tc.name == "missing media deadline" {
 				require.Empty(t, rec.Body.String(), "a wrong-media response is never forwarded")
 			}
+			logs = gatewayNativeSplitProviderRejection(t, logs, tc.status, sentinel)
 			require.Equal(t, 1, strings.Count(string(logs), "\n"), "one bounded diagnostic line per failed call")
 			var event map[string]any
 			require.NoError(t, json.Unmarshal(logs, &event))
@@ -571,4 +573,31 @@ func TestGatewayNativeResponsesLiteHeaderIsProfileScoped(t *testing.T) {
 			require.Equal(t, payload, actual, "MCP/tool/input bytes stay unchanged")
 		})
 	}
+}
+
+// gatewayNativeSplitProviderRejection removes the separate provider rejection
+// line (one for each 4xx/5xx) and proves it carries no private content.
+func gatewayNativeSplitProviderRejection(t *testing.T, logs []byte, status int, private ...string) []byte {
+	t.Helper()
+	var rest [][]byte
+	rejections := 0
+	for _, line := range bytes.SplitAfter(logs, []byte("\n")) {
+		var event map[string]any
+		if json.Unmarshal(bytes.TrimSpace(line), &event) != nil || event["event"] != gatewayNativeRejectionEvent {
+			rest = append(rest, line)
+			continue
+		}
+		rejections++
+		require.EqualValues(t, status, event["http_status"])
+		require.Less(t, len(line), 4096)
+		for _, value := range private {
+			require.NotContains(t, string(line), value)
+		}
+	}
+	if status >= 400 && status <= 599 {
+		require.Equal(t, 1, rejections, "one provider rejection line per 4xx/5xx")
+	} else {
+		require.Zero(t, rejections)
+	}
+	return bytes.Join(rest, nil)
 }
