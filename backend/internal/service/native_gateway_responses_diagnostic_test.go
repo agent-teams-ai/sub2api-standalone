@@ -576,8 +576,7 @@ func TestGatewayNativeResponsesLiteHeaderIsProfileScoped(t *testing.T) {
 }
 
 // gatewayNativeSplitProviderRejection removes the separate provider rejection
-// line (one for each 4xx/5xx) and proves it carries no private content outside
-// the intentionally exported, whitelisted provider identifiers.
+// line (one for each 4xx/5xx) and proves it carries no private content.
 func gatewayNativeSplitProviderRejection(t *testing.T, logs []byte, status int, private ...string) []byte {
 	t.Helper()
 	var rest [][]byte
@@ -591,13 +590,8 @@ func gatewayNativeSplitProviderRejection(t *testing.T, logs []byte, status int, 
 		rejections++
 		require.EqualValues(t, status, event["http_status"])
 		require.Less(t, len(line), 4096)
-		for _, field := range []string{"provider_error_type", "provider_error_code", "provider_error_param"} {
-			delete(event, field)
-		}
-		stripped, err := json.Marshal(event)
-		require.NoError(t, err)
 		for _, value := range private {
-			require.NotContains(t, string(stripped), value)
+			require.NotContains(t, string(line), value)
 		}
 	}
 	if status >= 400 && status <= 599 {

@@ -5,8 +5,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +54,7 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 		require.EqualValues(t, 400, event["http_status"])
 		require.Equal(t, "invalid_request_error", event["provider_error_type"])
 		require.Equal(t, "400", event["provider_error_code"])
-		require.Equal(t, "redacted", event["provider_error_param"], "brackets are outside the identifier whitelist")
+		require.Equal(t, "tools", event["provider_error_param"], "only the public first segment of a parameter path")
 		require.Equal(t, "invalid value for tools: unsupported schema", event["provider_error_message"])
 		require.Equal(t, "DeepInfra", event["provider_error_upstream_name"])
 		require.Equal(t, []any{"input", "instructions", "metadata", "model", "other", "reasoning", "stream", "text", "tools"}, event["request_fields"])
@@ -99,6 +101,29 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 		require.NotContains(t, event, "provider_error_message", "a message with no provider wording is dropped")
 	})
 
+	t.Run("caller-chosen nested names never escape through message or param", func(t *testing.T) {
+		const nested = "metadata.patient_ssn_123_45_6789"
+		for _, errorBody := range []string{
+			`{"error":{"message":"invalid parameter ` + nested + ` is not allowed","param":"` + nested + `"}}`,
+			`{"error":{"message":"unknown field input[0].private_note","param":"input[0].private_note"}}`,
+		} {
+			event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, []byte(errorBody), ""))
+			for _, private := range []string{"patient", "ssn", "6789", "private_note", "[0]"} {
+				require.NotContains(t, event["provider_error_message"], private)
+				require.NotContains(t, event["provider_error_param"], private)
+			}
+		}
+		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request,
+			[]byte(`{"error":{"message":"invalid parameter `+nested+` is not allowed","param":"`+nested+`"}}`), ""))
+		require.Equal(t, "metadata", event["provider_error_param"])
+		require.Equal(t, "invalid parameter metadata is not allowed", event["provider_error_message"])
+		event = decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request,
+			[]byte(`{"error":{"param":"patient_ssn","type":"`+prompt+`","code":"Mixed_Case"}}`), ""))
+		require.Equal(t, "redacted", event["provider_error_param"], "unknown top-level names are not exported")
+		require.Equal(t, "redacted", event["provider_error_type"])
+		require.Equal(t, "redacted", event["provider_error_code"])
+	})
+
 	t.Run("long safe message is cut and non-errors emit nothing", func(t *testing.T) {
 		message := strings.Repeat("too many tools in request. ", 20)
 		event := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointChatCompletions, "model", 503, request, []byte(`{"error":{"message":"`+message+`"}}`), ""))
@@ -107,4 +132,17 @@ func TestGatewayNativeProviderRejectionLineNeverExportsContent(t *testing.T) {
 		gzipped := decode(t, gatewayNativeProviderRejectionLine(ctx, a, gatewayNativeEndpointResponses, "model", 400, request, []byte(`{"error":{"code":"x"}}`), "gzip"))
 		require.NotContains(t, gzipped, "provider_error_code")
 	})
+}
+
+// A stalled provider error body must not hold the dispatch: the diagnostic
+// read is interrupted at the idle bound and keeps only the bytes already read.
+func TestGatewayNativeReadRejectionBodyIsTimeBounded(t *testing.T) {
+	reader, writer := io.Pipe()
+	go func() { _, _ = writer.Write([]byte(`{"error":`)) }()
+	ctx := WithGatewayNativeProviderReadIdle(context.Background(), 50*time.Millisecond)
+	start := time.Now()
+	prefix, body := gatewayNativeReadRejectionBody(ctx, reader, func() { _ = reader.CloseWithError(io.ErrClosedPipe) })
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, `{"error":`, string(prefix))
+	require.NoError(t, body.Close())
 }

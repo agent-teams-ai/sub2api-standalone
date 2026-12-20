@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
@@ -25,6 +26,9 @@ const (
 	gatewayNativeRejectionTokenLimit   = 120
 	gatewayNativeRejectionMessageLimit = 160
 	gatewayNativeRejectionRedacted     = "redacted"
+	// The diagnostic read never waits longer than this, nor longer than the
+	// configured provider idle bound.
+	gatewayNativeRejectionReadTimeout = 5 * time.Second
 
 	gatewayNativeEndpointResponses       = "responses"
 	gatewayNativeEndpointChatCompletions = "chat_completions"
@@ -32,6 +36,9 @@ const (
 
 var (
 	gatewayNativeRejectionToken = regexp.MustCompile(`^[A-Za-z0-9_.:/-]+$`)
+	// Provider error type/code are protocol identifiers: lowercase only, so
+	// mixed-case echoed values and sentinels cannot pass.
+	gatewayNativeRejectionErrorToken = regexp.MustCompile(`^[a-z0-9_.:/-]+$`)
 	// Plain sentences only: no quotes, braces, angle brackets, backslashes or
 	// control characters, so JSON fragments and markup cannot pass.
 	gatewayNativeRejectionMessage = regexp.MustCompile(`^[A-Za-z0-9 _.,:;/()'=\[\]-]+$`)
@@ -117,9 +124,8 @@ func gatewayNativeSafeMessage(value string) string {
 		replacement := "*"
 		if lower := strings.ToLower(core); gatewayNativeRejectionTerms[lower] {
 			replacement = lower
-		} else if gatewayNativeErrorParameterPath.MatchString(core) &&
-			gatewayNativeRejectionKnownFields[strings.FieldsFunc(core, func(c rune) bool { return c == '.' || c == '[' })[0]] {
-			replacement = core
+		} else if field := gatewayNativeRejectionPublicField(core); field != "" {
+			replacement = field // only the public first segment, never nested names.
 		}
 		if replacement != "*" {
 			kept++
@@ -156,6 +162,32 @@ var gatewayNativeRejectionTerms = func() map[string]bool {
 	}
 	return terms
 }()
+
+// gatewayNativeRejectionPublicField returns the first segment of a parameter
+// path when it is a public top-level request field; caller-chosen nested names
+// and indexes are never returned.
+func gatewayNativeRejectionPublicField(path string) string {
+	if !gatewayNativeErrorParameterPath.MatchString(path) {
+		return ""
+	}
+	field := strings.FieldsFunc(path, func(c rune) bool { return c == '.' || c == '[' })[0]
+	if !gatewayNativeRejectionKnownFields[field] {
+		return ""
+	}
+	return field
+}
+
+// gatewayNativeSafeErrorToken keeps a lowercase provider error identifier.
+func gatewayNativeSafeErrorToken(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if len(value) > gatewayNativeRejectionTokenLimit || !gatewayNativeRejectionErrorToken.MatchString(value) || gatewayNativeLooksSecret(value) {
+		return gatewayNativeRejectionRedacted
+	}
+	return value
+}
 
 func gatewayNativeLooksSecret(value string) bool {
 	return gatewayNativeRejectionOpaqueRun.MatchString(value) || gatewayNativeRejectionCredential.MatchString(value)
@@ -198,9 +230,14 @@ func gatewayNativeProviderErrorFacts(event *gatewayNativeProviderRejection, body
 		}
 		return ""
 	}
-	event.ProviderErrorType = gatewayNativeSafeToken(text(selected.Get("type")))
-	event.ProviderErrorCode = gatewayNativeSafeToken(text(selected.Get("code")))
-	event.ProviderErrorParam = gatewayNativeSafeToken(text(selected.Get("param")))
+	event.ProviderErrorType = gatewayNativeSafeErrorToken(text(selected.Get("type")))
+	event.ProviderErrorCode = gatewayNativeSafeErrorToken(text(selected.Get("code")))
+	if param := strings.TrimSpace(text(selected.Get("param"))); param != "" {
+		event.ProviderErrorParam = gatewayNativeRejectionPublicField(param)
+		if event.ProviderErrorParam == "" {
+			event.ProviderErrorParam = gatewayNativeRejectionRedacted
+		}
+	}
 	message := selected.Get("message")
 	if message.Type != gjson.String {
 		message = root.Get("detail") // NVIDIA/FastAPI style flat detail string.
@@ -250,12 +287,20 @@ func gatewayNativeRequestFacts(event *gatewayNativeProviderRejection, body []byt
 
 // gatewayNativeReadRejectionBody captures a bounded prefix of a failing
 // response and returns a body that replays it, so existing classifiers see the
-// same bytes and the physical body still closes exactly once.
-func gatewayNativeReadRejectionBody(body io.ReadCloser) ([]byte, io.ReadCloser) {
+// same bytes and the physical body still closes exactly once. The read is
+// time-bounded: on expiry abort interrupts the blocked read (by cancelling the
+// upstream request or closing the body) and only the bytes read so far are used.
+func gatewayNativeReadRejectionBody(ctx context.Context, body io.ReadCloser, abort func()) ([]byte, io.ReadCloser) {
 	if body == nil {
 		return nil, body
 	}
+	timeout := gatewayNativeRejectionReadTimeout
+	if idle, _ := ctx.Value(gatewayNativeProviderReadIdleKey{}).(time.Duration); idle > 0 && idle < timeout {
+		timeout = idle
+	}
+	timer := time.AfterFunc(timeout, abort)
 	prefix, _ := io.ReadAll(io.LimitReader(body, gatewayNativeRejectionBodyLimit))
+	timer.Stop()
 	return prefix, struct {
 		io.Reader
 		io.Closer
