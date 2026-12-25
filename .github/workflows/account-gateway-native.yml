@@ -73,7 +73,7 @@ jobs:
           test -z "$(git status --porcelain)"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache-dependency-path: backend/go.sum
       - name: Native declaration inventory export and bounded compatibility diff
         working-directory: backend
@@ -422,7 +422,7 @@ jobs:
           ref: ${{ env.EXPECTED_REVISION }}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache-dependency-path: backend/go.sum
       - name: Compile current writer and the exact compatible production reader
         run: |
