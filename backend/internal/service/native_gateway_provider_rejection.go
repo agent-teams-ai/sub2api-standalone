@@ -157,6 +157,10 @@ var gatewayNativeRejectionTerms = func() map[string]bool {
 		"content", "request", "error", "bad", "server", "internal", "unavailable", "overloaded", "timeout", "busy",
 		"available", "found", "exist", "does", "unauthorized", "forbidden", "authentication", "key", "access",
 		"denied", "disabled", "enabled", "deprecated", "empty", "duplicate", "malformed", "unrecognized",
+		// NVIDIA Cloud Functions deployment states, e.g. "Function id '<uuid>':
+		// DEGRADED function cannot be invoked". Here "function" is the hosted
+		// model deployment, not a request tool.
+		"id", "version", "degraded", "active", "inactive", "cannot", "invoked",
 	} {
 		terms[term] = true
 	}
