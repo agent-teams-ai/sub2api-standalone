@@ -6,7 +6,7 @@ Each build uses GoReleaser OSS in snapshot mode with the selected release versio
 
 The Linux/amd64 build job verifies the collected archive and manifest, extracts its regular binary and checks the actual `--version` output against the prepared version and full source commit before upload. This execution stays in the read-only build job, whose source checkout does not persist credentials. The helper rechecks the collected bytes after execution; the publisher later verifies those same uploaded archive and manifest bytes without executing the selected application binary under publication permissions.
 
-Go cache restoration is read-only and isolated by target, with fallback to the preceding target cache. The binary build job does not save caches, and setup-go caching remains disabled. Matrix jobs upload uniquely named artifacts. The publishing job extracts only the regular Linux binary from each verified archive and restores its executable permission before constructing Docker contexts. QEMU remains limited to runtime-image instructions. GHCR is always retained. Simple mode still publishes only the amd64 GHCR image and the simple release description.
+Binary build jobs are uncached: they neither restore nor save Actions caches, and setup-go caching remains disabled. Matrix jobs upload uniquely named artifacts. The publishing job extracts only the regular Linux binary from each verified archive and restores its executable permission before constructing Docker contexts. QEMU remains limited to runtime-image instructions. GHCR is always retained. Simple mode still publishes only the amd64 GHCR image and the simple release description.
 
 All build jobs use the commit resolved by `prepare`, including a manual release's selected tag. Helper scripts and both existing GoReleaser templates are captured from the workflow revision and passed as a run-local artifact. The templates travel as non-hidden `goreleaser.yaml` and `goreleaser.simple.yaml`, preserving the existing template bytes without requiring hidden-file inclusion. Read-only build jobs use the selected application's build configuration; the publisher requires the captured workflow templates and never falls back to a selected-source template. Missing or malformed captured templates refuse publication configuration. The workflow serializes release runs to prevent simultaneous updates to moving image tags.
 
@@ -27,7 +27,7 @@ gh workflow run release.yml --ref <branch> \
 
 A dry run builds all selected archives and both runtime images, verifies artifact provenance and produces the final checksum file. It exports images locally as OCI archives instead of pushing them. It skips registry logins, GitHub Release publication, DockerHub description updates, Telegram notifications and VERSION synchronization. Test the simple path separately with `simple_release=true`.
 
-Dry-run artifacts are available in the Actions run, including `release-dry-run-report`. Compare job start/end times, GoReleaser's build duration and cache restore results. Do not present an initial cold-cache run as a warmed-cache benchmark; publishing network time is not measured by dry runs.
+Dry-run artifacts are available in the Actions run, including `release-dry-run-report`. Compare job start/end times and GoReleaser's build duration. Binary builds are uncached, and publishing network time is not measured by dry runs.
 
 Helper checks:
 

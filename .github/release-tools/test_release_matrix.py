@@ -418,8 +418,7 @@ class ReleaseMatrixTest(unittest.TestCase):
         self.assertEqual(build_job['permissions'], {'contents': 'read'})
         build_steps = build_job['steps']
         cache_steps = [step for step in build_steps if step.get('uses', '').startswith('actions/cache')]
-        self.assertTrue(cache_steps)
-        self.assertTrue(all(step['uses'].startswith('actions/cache/restore@') for step in cache_steps))
+        self.assertFalse(cache_steps)
         setup_go = next(step for step in build_steps if step.get('uses', '').startswith('actions/setup-go@'))
         self.assertFalse(setup_go['with']['cache'])
         checkout = next(step for step in build_steps if step.get('uses', '').startswith('actions/checkout@'))
