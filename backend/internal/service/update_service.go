@@ -12,7 +12,9 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -24,13 +26,15 @@ import (
 
 var (
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
+	ErrUpdateManagedExternally   = infraerrors.Conflict("UPDATE_MANAGED_EXTERNALLY", "update this installation through its container or source deployment owner")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
 )
 
 const (
 	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
+	githubRepo     = "agent-teams-ai/sub2api-standalone"
+	upstreamRepo   = "Wei-Shaw/sub2api"
 
 	// Security: allowed download domains for updates
 	allowedDownloadHost = "github.com"
@@ -65,16 +69,79 @@ type UpdateService struct {
 	githubClient   GitHubReleaseClient
 	currentVersion string
 	buildType      string // "source" for manual builds, "release" for CI builds
+	repository     string
+	updateMode     string
 }
 
 // NewUpdateService creates a new UpdateService
 func NewUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, version, buildType string) *UpdateService {
+	distribution := os.Getenv("SUB2API_DISTRIBUTION")
+	if executable, err := os.Executable(); err == nil {
+		if recorded := recordedDistribution(executable); recorded != "" {
+			if distribution == "" {
+				distribution = recorded
+			} else if distribution != recorded {
+				distribution = "invalid"
+			}
+		}
+	}
+	repository := githubRepo
+	switch distribution {
+	case "", "standalone":
+	case "upstream":
+		repository = upstreamRepo
+	default:
+		repository = ""
+	}
+	mode := "source"
+	if buildType == "release" {
+		mode = "binary"
+	}
+	if managedContainer() {
+		mode = "container"
+	}
 	return &UpdateService{
+		repository:     repository,
+		updateMode:     mode,
 		cache:          cache,
 		githubClient:   githubClient,
 		currentVersion: version,
 		buildType:      buildType,
 	}
+}
+
+// The CLI installer records the selected source beside the executable without
+// rewriting an existing service configuration. A conflicting environment refuses.
+func recordedDistribution(executable string) string {
+	resolved, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		return "invalid"
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(resolved), ".distribution"))
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		return "invalid"
+	}
+	value := strings.TrimSpace(string(data))
+	if value != "standalone" && value != "upstream" {
+		return "invalid"
+	}
+	return value
+}
+
+// Container images retain version ownership in their deployment tooling.
+func managedContainer() bool {
+	if os.Getenv("SUB2API_MANAGED_CONTAINER") == "true" {
+		return true
+	}
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateInfo contains update information
@@ -86,6 +153,8 @@ type UpdateInfo struct {
 	Cached         bool         `json:"cached"`
 	Warning        string       `json:"warning,omitempty"`
 	BuildType      string       `json:"build_type"` // "source" or "release"
+	Repository     string       `json:"repository"`
+	UpdateMode     string       `json:"update_mode"` // binary, source, container
 }
 
 // ReleaseInfo contains GitHub release details
@@ -131,6 +200,9 @@ type GitHubAsset struct {
 
 // CheckUpdate checks for available updates
 func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInfo, error) {
+	if s.repository != githubRepo && s.repository != upstreamRepo {
+		return s.decorateInfo(&UpdateInfo{LatestVersion: s.currentVersion, Warning: "invalid distribution; no release source selected"}), nil
+	}
 	// Try cache first
 	if !force {
 		if cached, err := s.getFromCache(ctx); err == nil && cached != nil {
@@ -144,15 +216,16 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 		// Return cached on error
 		if cached, cacheErr := s.getFromCache(ctx); cacheErr == nil && cached != nil {
 			cached.Warning = "Using cached data: " + err.Error()
+			cached.HasUpdate = false
 			return cached, nil
 		}
-		return &UpdateInfo{
+		return s.decorateInfo(&UpdateInfo{
 			CurrentVersion: s.currentVersion,
 			LatestVersion:  s.currentVersion,
 			HasUpdate:      false,
 			Warning:        err.Error(),
 			BuildType:      s.buildType,
-		}, nil
+		}), nil
 	}
 
 	// Cache result
@@ -160,58 +233,60 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 	return info, nil
 }
 
+func (s *UpdateService) decorateInfo(info *UpdateInfo) *UpdateInfo {
+	info.CurrentVersion = s.currentVersion
+	info.BuildType = s.buildType
+	info.Repository = s.repository
+	info.UpdateMode = s.updateMode
+	if s.updateMode == "container" && !strings.HasPrefix(info.Warning, "Container updates") {
+		info.Warning = "Container updates and rollback are managed by the deployment owner; select a verified image digest there. " + info.Warning
+	}
+	return info
+}
+
 // PerformUpdate downloads and applies the update
 // Uses atomic file replacement pattern for safe in-place updates
 func (s *UpdateService) PerformUpdate(ctx context.Context) error {
+	if s.updateMode != "binary" {
+		return ErrUpdateManagedExternally
+	}
 	info, err := s.CheckUpdate(ctx, true)
 	if err != nil {
 		return err
 	}
 
+	if info.Warning != "" {
+		return fmt.Errorf("release unavailable: %s", info.Warning)
+	}
 	if !info.HasUpdate {
 		return ErrNoUpdateAvailable
 	}
 
-	return s.applyReleaseAssets(ctx, info.ReleaseInfo.Assets)
+	if info.ReleaseInfo == nil {
+		return fmt.Errorf("release unavailable: %s", info.Warning)
+	}
+	return s.applyReleaseAssets(ctx, info.LatestVersion, info.ReleaseInfo.Assets)
 }
 
 // applyReleaseAssets downloads the platform archive from the given release assets,
 // verifies its checksum, and atomically swaps the running binary.
 // Shared by PerformUpdate (latest) and RollbackToVersion (specific older version).
-func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []Asset) error {
-	// Find matching archive and checksum for current platform
-	archiveName := s.getArchiveName()
-	var downloadURL string
-	var checksumURL string
-
-	for _, asset := range releaseAssets {
-		if strings.Contains(asset.Name, archiveName) && !strings.HasSuffix(asset.Name, ".txt") {
-			downloadURL = asset.DownloadURL
-		}
-		if asset.Name == "checksums.txt" {
-			checksumURL = asset.DownloadURL
-		}
-	}
-
-	if downloadURL == "" {
-		return fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-
-	// SECURITY: Validate download URL is from trusted domain
-	if err := validateDownloadURL(downloadURL); err != nil {
-		return fmt.Errorf("invalid download URL: %w", err)
-	}
-	if checksumURL != "" {
-		if err := validateDownloadURL(checksumURL); err != nil {
-			return fmt.Errorf("invalid checksum URL: %w", err)
-		}
-	}
-
-	// Get current executable path
+func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, releaseAssets []Asset) error {
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
 	}
+	return s.installReleaseAssets(ctx, version, releaseAssets, exePath)
+}
+
+// installReleaseAssets stages and verifies an artifact before replacing its target.
+func (s *UpdateService) installReleaseAssets(ctx context.Context, version string, releaseAssets []Asset, exePath string) error {
+	archive, checksum, err := s.releaseAssets(version, releaseAssets)
+	if err != nil {
+		return err
+	}
+	downloadURL, checksumURL := archive.DownloadURL, checksum.DownloadURL
+
 	exePath, err = filepath.EvalSymlinks(exePath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve symlinks: %w", err)
@@ -233,11 +308,11 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 		return fmt.Errorf("download failed: %w", err)
 	}
 
-	// Verify checksum if available
-	if checksumURL != "" {
-		if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
-			return fmt.Errorf("checksum verification failed: %w", err)
-		}
+	if stat, err := os.Stat(archivePath); err != nil || stat.Size() != archive.Size {
+		return fmt.Errorf("archive size does not match release metadata")
+	}
+	if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
+		return fmt.Errorf("checksum verification failed: %w", err)
 	}
 
 	// Extract binary from archive
@@ -249,6 +324,14 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 	// Set executable permission before replacement
 	if err := os.Chmod(newBinaryPath, 0755); err != nil {
 		return fmt.Errorf("chmod failed: %w", err)
+	}
+
+	// Verify the executable reports this release version before touching the old binary.
+	verifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	versionOutput, err := exec.CommandContext(verifyCtx, newBinaryPath, "--version").CombinedOutput()
+	if err != nil || !strings.Contains(string(versionOutput), "Sub2API "+strings.TrimPrefix(version, "v")+" (commit:") {
+		return fmt.Errorf("downloaded binary version does not match release %s", version)
 	}
 
 	// Atomic replacement using rename pattern:
@@ -281,6 +364,9 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 
 // Rollback restores the previous version
 func (s *UpdateService) Rollback() error {
+	if s.updateMode != "binary" {
+		return ErrUpdateManagedExternally
+	}
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
@@ -327,6 +413,9 @@ func (s *UpdateService) ListRollbackVersions(ctx context.Context) ([]RollbackVer
 // The target must be one of the versions returned by ListRollbackVersions;
 // anything else (including the current version) is rejected.
 func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) error {
+	if s.updateMode != "binary" {
+		return ErrUpdateManagedExternally
+	}
 	target := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if target == "" {
 		return ErrRollbackVersionNotAllowed
@@ -357,13 +446,16 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 		}
 	}
 
-	return s.applyReleaseAssets(ctx, assets)
+	return s.applyReleaseAssets(ctx, strings.TrimPrefix(match.TagName, "v"), assets)
 }
 
 // fetchRollbackCandidates fetches recent releases and keeps the newest
 // maxRollbackVersions entries strictly older than the current version.
 func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, githubRepo, rollbackFetchPageSize)
+	if s.repository != githubRepo && s.repository != upstreamRepo {
+		return nil, fmt.Errorf("invalid distribution; no release source selected")
+	}
+	releases, err := s.githubClient.FetchRecentReleases(ctx, s.repository, rollbackFetchPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +467,14 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 			continue
 		}
 		v := strings.TrimPrefix(r.TagName, "v")
-		if v == "" || seen[v] {
+		if !releaseVersion.MatchString(r.TagName) || seen[v] || r.HTMLURL != "https://github.com/"+s.repository+"/releases/tag/"+r.TagName {
+			continue
+		}
+		assets := make([]Asset, len(r.Assets))
+		for i, asset := range r.Assets {
+			assets[i] = Asset{Name: asset.Name, DownloadURL: asset.BrowserDownloadURL, Size: asset.Size}
+		}
+		if _, _, err := s.releaseAssets(v, assets); err != nil {
 			continue
 		}
 		// Only versions strictly older than current (also excludes current itself)
@@ -400,11 +499,17 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 }
 
 func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, error) {
-	release, err := s.githubClient.FetchLatestRelease(ctx, githubRepo)
+	release, err := s.githubClient.FetchLatestRelease(ctx, s.repository)
 	if err != nil {
 		return nil, err
 	}
 
+	if release == nil || release.Draft || release.Prerelease || !releaseVersion.MatchString(release.TagName) {
+		return nil, fmt.Errorf("no stable release available from %s", s.repository)
+	}
+	if release.HTMLURL != "https://github.com/"+s.repository+"/releases/tag/"+release.TagName {
+		return nil, fmt.Errorf("release source does not match %s", s.repository)
+	}
 	latestVersion := strings.TrimPrefix(release.TagName, "v")
 
 	assets := make([]Asset, len(release.Assets))
@@ -416,7 +521,7 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		}
 	}
 
-	return &UpdateInfo{
+	info := &UpdateInfo{
 		CurrentVersion: s.currentVersion,
 		LatestVersion:  latestVersion,
 		HasUpdate:      compareVersions(s.currentVersion, latestVersion) < 0,
@@ -429,7 +534,53 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		},
 		Cached:    false,
 		BuildType: s.buildType,
-	}, nil
+	}
+	if info.HasUpdate {
+		if _, _, err := s.releaseAssets(latestVersion, assets); err != nil {
+			info.HasUpdate = false
+			info.Warning = err.Error()
+		}
+	}
+	return s.decorateInfo(info), nil
+}
+
+var releaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// Accept only exact platform/version names from this distribution's release.
+// A release with no binary (simple image release) is never an upstream fallback.
+func (s *UpdateService) releaseAssets(version string, assets []Asset) (Asset, Asset, error) {
+	if !releaseVersion.MatchString(version) || runtime.GOOS == "windows" {
+		return Asset{}, Asset{}, fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	name := fmt.Sprintf("sub2api_%s_%s.tar.gz", strings.TrimPrefix(version, "v"), s.getArchiveName())
+	prefix := "https://github.com/" + s.repository + "/releases/download/v" + strings.TrimPrefix(version, "v") + "/"
+	var archive, checksum Asset
+	for _, asset := range assets {
+		if asset.Name != name && asset.Name != "checksums.txt" {
+			continue
+		}
+		if asset.DownloadURL != prefix+asset.Name || asset.Size <= 0 || asset.Size > maxDownloadSize {
+			return Asset{}, Asset{}, fmt.Errorf("invalid release asset source, version or size: %s", asset.Name)
+		}
+		if asset.Name == name {
+			if archive.Name != "" {
+				return Asset{}, Asset{}, fmt.Errorf("duplicate platform archive")
+			}
+			archive = asset
+		} else {
+			if checksum.Name != "" {
+				return Asset{}, Asset{}, fmt.Errorf("duplicate checksum file")
+			}
+			checksum = asset
+		}
+	}
+	if archive.Name == "" {
+		return Asset{}, Asset{}, fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	if checksum.Name == "" {
+		return Asset{}, Asset{}, fmt.Errorf("checksums.txt is required for release installation")
+	}
+	return archive, checksum, nil
 }
 
 func (s *UpdateService) downloadFile(ctx context.Context, downloadURL, dest string) error {
@@ -554,7 +705,7 @@ func (s *UpdateService) extractBinary(archivePath, destPath string) error {
 			if baseName == "sub2api" || baseName == "sub2api.exe" {
 				// Additional security: limit file size (max 500MB)
 				const maxBinarySize = 500 * 1024 * 1024
-				if hdr.Size > maxBinarySize {
+				if hdr.Size <= 0 || hdr.Size > maxBinarySize {
 					return fmt.Errorf("binary too large: %d bytes (max %d)", hdr.Size, maxBinarySize)
 				}
 
@@ -603,23 +754,29 @@ func (s *UpdateService) getFromCache(ctx context.Context) (*UpdateInfo, error) {
 		Latest      string       `json:"latest"`
 		ReleaseInfo *ReleaseInfo `json:"release_info"`
 		Timestamp   int64        `json:"timestamp"`
+		Repository  string       `json:"repository"`
+		Warning     string       `json:"warning"`
 	}
 	if err := json.Unmarshal([]byte(data), &cached); err != nil {
 		return nil, err
 	}
 
+	if cached.Repository != s.repository {
+		return nil, fmt.Errorf("cache source mismatch")
+	}
 	if time.Now().Unix()-cached.Timestamp > updateCacheTTL {
 		return nil, fmt.Errorf("cache expired")
 	}
 
-	return &UpdateInfo{
+	return s.decorateInfo(&UpdateInfo{
 		CurrentVersion: s.currentVersion,
 		LatestVersion:  cached.Latest,
-		HasUpdate:      compareVersions(s.currentVersion, cached.Latest) < 0,
+		HasUpdate:      compareVersions(s.currentVersion, cached.Latest) < 0 && cached.Warning == "",
 		ReleaseInfo:    cached.ReleaseInfo,
 		Cached:         true,
 		BuildType:      s.buildType,
-	}, nil
+		Warning:        cached.Warning,
+	}), nil
 }
 
 func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
@@ -627,10 +784,14 @@ func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
 		Latest      string       `json:"latest"`
 		ReleaseInfo *ReleaseInfo `json:"release_info"`
 		Timestamp   int64        `json:"timestamp"`
+		Repository  string       `json:"repository"`
+		Warning     string       `json:"warning"`
 	}{
 		Latest:      info.LatestVersion,
 		ReleaseInfo: info.ReleaseInfo,
 		Timestamp:   time.Now().Unix(),
+		Repository:  s.repository,
+		Warning:     info.Warning,
 	}
 
 	data, _ := json.Marshal(cacheData)

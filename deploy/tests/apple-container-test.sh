@@ -42,6 +42,12 @@ if "${SCRIPT}" up >/dev/null 2>&1; then
     fail "up accepted an insecure env file"
 fi
 chmod 600 "${ENV_FILE}"
+if missing_image_output="$("${SCRIPT}" up 2>&1)"; then
+    fail "up accepted a missing Standalone image"
+fi
+[[ "${missing_image_output}" == *"No verified Standalone image selected"* ]] || fail "missing image failed for the wrong reason"
+assert_missing "${STATE_DIR}/containers/sub2api-apple"
+printf '\nSUB2API_IMAGE=ghcr.io/agent-teams-ai/sub2api@sha256:%064d\n' 0 >>"${ENV_FILE}"
 
 "${SCRIPT}" up
 assert_exists "${STATE_DIR}/containers/sub2api-apple"

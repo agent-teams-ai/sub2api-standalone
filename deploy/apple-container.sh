@@ -414,7 +414,24 @@ validate_env_file_security() {
 prepare_environment() {
     validate_env_file_security
 
-    APP_IMAGE="$(read_env_value APPLE_CONTAINER_SUB2API_IMAGE weishaw/sub2api:latest)"
+    APP_IMAGE="$(read_env_value APPLE_CONTAINER_SUB2API_IMAGE)"
+    [[ -n "${APP_IMAGE}" ]] || APP_IMAGE="$(read_env_value SUB2API_IMAGE)"
+    distribution="$(read_env_value SUB2API_DISTRIBUTION)"
+    # An existing explicit upstream image remains upstream until its owner changes it.
+    if [[ -z "${distribution}" && "${APP_IMAGE}" == weishaw/sub2api:* ]]; then
+        distribution=upstream
+    fi
+    distribution="${distribution:-standalone}"
+    case "${distribution}" in
+        standalone)
+            [[ "${APP_IMAGE}" =~ ^ghcr\.io/agent-teams-ai/sub2api@sha256:[a-f0-9]{64}$ ]] || \
+                die "No verified Standalone image selected. Set SUB2API_IMAGE to ghcr.io/agent-teams-ai/sub2api@sha256:<digest>; existing installation is unchanged."
+            ;;
+        upstream)
+            [[ -n "${APP_IMAGE}" ]] || die "Select the existing upstream image explicitly."
+            ;;
+        *) die "SUB2API_DISTRIBUTION must be standalone or upstream." ;;
+    esac
     POSTGRES_IMAGE="$(read_env_value APPLE_CONTAINER_POSTGRES_IMAGE postgres:18-alpine)"
     REDIS_IMAGE="$(read_env_value APPLE_CONTAINER_REDIS_IMAGE redis:8-alpine)"
     BIND_HOST="$(read_env_value BIND_HOST 0.0.0.0)"
@@ -476,6 +493,8 @@ prepare_app_environment() {
     cat >>"${APP_ENV_FILE}" <<EOF
 
 AUTO_SETUP=true
+SUB2API_MANAGED_CONTAINER=true
+SUB2API_DISTRIBUTION=${distribution:-standalone}
 SERVER_HOST=0.0.0.0
 SERVER_PORT=8080
 DATABASE_HOST=${POSTGRES_ADDRESS}

@@ -245,7 +245,9 @@ Nginx drops headers containing underscores by default (e.g. `session_id`), which
 
 ## Deployment
 
-> The upstream install/download examples below and the checked-in Compose image defaults select upstream artifacts. The dashboard updater also checks upstream releases. For the organization-owned engine, use the [source and artifact guidance](docs/standalone-repository-migration.md#current-source-and-deployment-boundaries) before installing or upgrading. Repository migration alone does not verify the deployed artifact.
+For the organization-owned engine, follow [Standalone installation and updates](docs/standalone-installation.md). No verified release or image digest is asserted here: before the first qualified publication, build from the exact source SHA in that guide. Fresh Compose and Apple container deployments require an explicitly selected image. The organization installer requires a selected version and source commit and verifies the archive checksum before replacement. Container updates belong to the container owner.
+
+The upstream examples below are a separate upstream path, retained for provenance and operators who explicitly choose Wei-Shaw artifacts. They do not install the organization's customized engine. Preserve an existing deployment's source and settings; do not run new preparation over it.
 
 ### Method 1: Script Installation (Recommended for upstream)
 
@@ -316,7 +318,7 @@ curl -sSL https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/install
 
 ---
 
-### Method 2: Docker Compose (Recommended)
+### Method 2: Upstream Docker Compose
 
 Deploy with Docker Compose, including PostgreSQL and Redis containers.
 
@@ -485,6 +487,8 @@ rm -rf data/ postgres_data/ redis_data/
 
 ### Method 3: Apple container (macOS)
 
+Use the [Standalone guide](docs/standalone-installation.md) for the organization image. The clone below explicitly selects upstream.
+
 Apple-silicon Macs running macOS 26 can run the full Sub2API, PostgreSQL, and Redis stack with Apple `container` 1.1.0 or newer:
 
 ```bash
@@ -499,7 +503,9 @@ This is an operator-managed local workflow; Docker Compose remains the recommend
 
 ---
 
-### Method 4: Build from Source
+### Method 4: Upstream Build from Source
+
+For the organization engine, use the exact-source build in the [Standalone guide](docs/standalone-installation.md).
 
 Build and run from source code for development or customization.
 

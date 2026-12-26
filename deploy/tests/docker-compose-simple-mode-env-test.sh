@@ -30,6 +30,7 @@ for filename in (
             os.environ, POSTGRES_PASSWORD="compose-test-password",
             DATABASE_HOST="postgres", DATABASE_PASSWORD="compose-test-password",
             REDIS_HOST="redis",
+            SUB2API_IMAGE="ghcr.io/agent-teams-ai/sub2api@sha256:" + "1" * 64,
         )
         env.pop(key, None)
         if value is not None:

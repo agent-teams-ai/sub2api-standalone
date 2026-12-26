@@ -51,6 +51,12 @@ def sha256(path):
 
 
 def plan(args):
+    if (args.immutable_only or args.dry_run) and (args.notify or args.sync_version_file):
+        raise ValueError('notifications and VERSION synchronization require a non-dry release with --no-immutable-only')
+    repository = os.environ['GITHUB_REPOSITORY']
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+        raise ValueError('invalid release repository')
+    owner, name = repository.split('/')
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if args.dry_run:
         version = VERSION_FILE.read_text().strip()
@@ -67,10 +73,13 @@ def plan(args):
         raise ValueError('invalid VERSION')
     VERSION_FILE.write_text(version + '\n')
     result = {'sha': sha, 'tag': tag, 'version': version,
-              'owner_lower': os.environ.get('GITHUB_REPOSITORY_OWNER', '').lower(),
+              'owner': owner, 'owner_lower': owner.lower(), 'name': name, 'repository': repository,
+              'image': f'ghcr.io/{owner.lower()}/sub2api',
               'simple': str(args.simple).lower(), 'dry_run': str(args.dry_run).lower(),
+              'immutable_only': str(args.immutable_only).lower(),
               'date': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
               'matrix': json.dumps({'include': targets(args.simple)}, separators=(',', ':'))}
+    print(json.dumps(result, sort_keys=True))
     with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
         for key, value in result.items():
             output.write(f'{key}={value}\n')
@@ -154,6 +163,21 @@ def contexts(args):
         shutil.copytree('backend/resources', dest / 'backend/resources', dirs_exist_ok=True)
 
 
+def verify_binary_version(args):
+    if not re.fullmatch(r'[0-9a-fA-F]{40}', args.sha) or not VERSION_RE.fullmatch(args.version):
+        raise ValueError('binary verification requires a full source SHA and release version')
+    result = subprocess.run([str(Path(args.path).resolve()), '--version'],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, check=True, timeout=10)
+    # Go's standard logger writes to stderr with an optional date/time prefix.
+    pattern = (r'(?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? )?'
+               r'Sub2API ' + re.escape(args.version) + r' \(commit: '
+               + re.escape(args.sha) + r', built: [^\r\n()]+\)')
+    if not re.fullmatch(pattern, result.stdout.strip()):
+        raise ValueError('release binary version or full source commit does not match preparation')
+    print(json.dumps({'verified_binary': str(Path(args.path)), 'sha': args.sha, 'version': args.version}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -161,6 +185,9 @@ def main():
     p.add_argument('--ref', required=True)
     p.add_argument('--simple', action='store_true')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--immutable-only', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--notify', action='store_true')
+    p.add_argument('--sync-version-file', action='store_true')
     p.set_defaults(run=plan)
     p = commands.add_parser('config')
     p.add_argument('mode', choices=['build', 'publish'])
@@ -173,6 +200,10 @@ def main():
     for arg in ('version', 'sha', 'goos', 'goarch', 'output'):
         p.add_argument('--' + arg, required=True)
     p.set_defaults(run=collect)
+    p = commands.add_parser('verify-binary-version')
+    for arg in ('path', 'sha', 'version'):
+        p.add_argument('--' + arg, required=True)
+    p.set_defaults(run=verify_binary_version)
     for command, handler in [('verify', verify), ('contexts', contexts)]:
         p = commands.add_parser(command)
         for arg in ('version', 'sha', 'input'):
