@@ -417,6 +417,11 @@ class ReleaseMatrixTest(unittest.TestCase):
         build_job = jobs['build-binaries']
         self.assertEqual(build_job['permissions'], {'contents': 'read'})
         build_steps = build_job['steps']
+        cache_steps = [step for step in build_steps if step.get('uses', '').startswith('actions/cache')]
+        self.assertTrue(cache_steps)
+        self.assertTrue(all(step['uses'].startswith('actions/cache/restore@') for step in cache_steps))
+        setup_go = next(step for step in build_steps if step.get('uses', '').startswith('actions/setup-go@'))
+        self.assertFalse(setup_go['with']['cache'])
         checkout = next(step for step in build_steps if step.get('uses', '').startswith('actions/checkout@'))
         self.assertFalse(checkout['with']['persist-credentials'])
         collect = next(i for i, step in enumerate(build_steps) if step.get('name') == 'Verify and collect the target archive')
