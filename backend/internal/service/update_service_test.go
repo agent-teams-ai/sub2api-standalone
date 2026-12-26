@@ -259,7 +259,7 @@ func TestUpdateServiceContainerRefusesMutations(t *testing.T) {
 	info, err := svc.CheckUpdate(context.Background(), true)
 	require.NoError(t, err)
 	require.Equal(t, "container", info.UpdateMode)
-	require.Contains(t, info.Warning, "deployment owner")
+	require.Contains(t, info.Warning, "no stable release")
 }
 
 func TestUpdateServiceRejectsWrongSourceAndIncompleteRelease(t *testing.T) {
@@ -307,7 +307,7 @@ func TestUpdateServiceInstallVerifiesBeforeReplacingPreviousBinary(t *testing.T)
 	if runtime.GOOS == "windows" {
 		t.Skip("binary archive updates are not supported on Windows")
 	}
-	for _, scenario := range []string{"valid", "checksum", "truncated", "wrong-version", "download"} {
+	for _, scenario := range []string{"valid", "prior-backup", "checksum", "truncated", "wrong-version", "download"} {
 		t.Run(scenario, func(t *testing.T) {
 			version := "0.1.2"
 			if scenario == "wrong-version" {
@@ -338,15 +338,26 @@ func TestUpdateServiceInstallVerifiesBeforeReplacingPreviousBinary(t *testing.T)
 			svc := newBinaryUpdateTestService(&updateServiceCacheStub{}, client, "0.1.1", "release")
 			target := filepath.Join(t.TempDir(), "sub2api")
 			require.NoError(t, os.WriteFile(target, []byte("previous-installation"), 0755))
+			if scenario == "prior-backup" {
+				require.NoError(t, os.WriteFile(target+".backup", []byte("older-user-backup"), 0755))
+			}
 			err = svc.installReleaseAssets(context.Background(), "0.1.2", assets, target)
 			installed, readErr := os.ReadFile(target)
 			require.NoError(t, readErr)
-			if scenario == "valid" {
+			if scenario == "valid" || scenario == "prior-backup" {
 				require.NoError(t, err)
 				require.Equal(t, binary, installed)
 				backup, err := os.ReadFile(target + ".backup")
 				require.NoError(t, err)
 				require.Equal(t, "previous-installation", string(backup))
+				if scenario == "prior-backup" {
+					archives, err := filepath.Glob(filepath.Join(filepath.Dir(target), ".sub2api-backup-*", "previous.backup"))
+					require.NoError(t, err)
+					require.Len(t, archives, 1)
+					older, err := os.ReadFile(archives[0])
+					require.NoError(t, err)
+					require.Equal(t, "older-user-backup", string(older))
+				}
 			} else {
 				require.Error(t, err)
 				require.Equal(t, "previous-installation", string(installed))
@@ -418,4 +429,85 @@ func TestUpdateServiceUnavailableCacheNeverOffersUpdate(t *testing.T) {
 	require.True(t, info.Cached)
 	require.False(t, info.HasUpdate)
 	require.Contains(t, info.Warning, "catalog unavailable")
+}
+
+func TestUpdateServiceContainerCachesAvailabilityWithoutFailureWarning(t *testing.T) {
+	t.Setenv("SUB2API_MANAGED_CONTAINER", "true")
+	assets := updateTestAssets("0.1.2", []byte("fixture"))
+	release := &GitHubRelease{TagName: "v0.1.2", HTMLURL: "https://github.com/agent-teams-ai/sub2api-standalone/releases/tag/v0.1.2"}
+	for _, asset := range assets {
+		release.Assets = append(release.Assets, GitHubAsset{Name: asset.Name, BrowserDownloadURL: asset.DownloadURL, Size: asset.Size})
+	}
+	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{release: release}, "0.1.1", "release")
+	for _, force := range []bool{true, false} {
+		info, err := svc.CheckUpdate(context.Background(), force)
+		require.NoError(t, err)
+		require.True(t, info.HasUpdate)
+		require.Empty(t, info.Warning)
+		require.Equal(t, "container", info.UpdateMode)
+		require.Equal(t, !force, info.Cached)
+	}
+}
+
+func TestUpdateServiceInstallationLockPreservesPendingOwner(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "sub2api")
+	release, err := acquireInstallationUpdateLock(target)
+	require.NoError(t, err)
+	_, err = acquireInstallationUpdateLock(target)
+	require.ErrorIs(t, err, ErrUpdateInstallationLocked)
+	pending := filepath.Join(filepath.Dir(target), ".sub2api-update.lock", "pending")
+	require.NoError(t, os.WriteFile(pending, []byte("host recovery evidence"), 0600))
+	require.ErrorContains(t, release(), "operator recovery")
+	retained, err := os.ReadFile(pending)
+	require.NoError(t, err)
+	require.Equal(t, "host recovery evidence", string(retained))
+	_, err = acquireInstallationUpdateLock(target)
+	require.ErrorIs(t, err, ErrUpdateInstallationLocked)
+}
+
+func TestUpdateServiceInstallationLockClosesItsOwnScope(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "sub2api")
+	release, err := acquireInstallationUpdateLock(target)
+	require.NoError(t, err)
+	require.NoError(t, release())
+	nextRelease, err := acquireInstallationUpdateLock(target)
+	require.NoError(t, err)
+	require.NoError(t, release())
+	_, err = acquireInstallationUpdateLock(target)
+	require.ErrorIs(t, err, ErrUpdateInstallationLocked)
+	require.NoError(t, nextRelease())
+}
+
+func TestUpdateServiceInstallRefusesHostLockBeforeChangingBinary(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "sub2api")
+	require.NoError(t, os.WriteFile(target, []byte("previous-installation"), 0755))
+	lock := filepath.Join(filepath.Dir(target), ".sub2api-update.lock")
+	require.NoError(t, os.Mkdir(lock, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(lock, "pending"), []byte("host transaction"), 0600))
+	svc := newBinaryUpdateTestService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.1", "release")
+	err := svc.installReleaseAssets(context.Background(), "0.1.2", updateTestAssets("0.1.2", []byte("fixture")), target)
+	require.ErrorIs(t, err, ErrUpdateInstallationLocked)
+	binary, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "previous-installation", string(binary))
+	pending, err := os.ReadFile(filepath.Join(lock, "pending"))
+	require.NoError(t, err)
+	require.Equal(t, "host transaction", string(pending))
+}
+
+func TestUpdateServiceInstallRefusesChangedDistributionAfterLock(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "sub2api")
+	require.NoError(t, os.WriteFile(target, []byte("previous-installation"), 0755))
+	svc := newBinaryUpdateTestService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.1", "release")
+	record := filepath.Join(filepath.Dir(target), ".distribution")
+	require.NoError(t, os.WriteFile(record, []byte("upstream\n"), 0600))
+	err := svc.installReleaseAssets(context.Background(), "0.1.2", updateTestAssets("0.1.2", []byte("fixture")), target)
+	require.ErrorIs(t, err, ErrUpdateSourceChanged)
+	binary, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "previous-installation", string(binary))
+	selected, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.Equal(t, "upstream\n", string(selected))
+	require.NoDirExists(t, filepath.Join(filepath.Dir(target), ".sub2api-update.lock"))
 }

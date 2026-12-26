@@ -659,7 +659,7 @@ prepare_download() {
     local archive_name="sub2api_${version_num}_${OS}_${ARCH}.tar.gz"
     local download_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_VERSION}/${archive_name}"
     local checksum_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_VERSION}/checksums.txt"
-    TEMP_DIR=$(mktemp -d)
+    TEMP_DIR=$(mktemp -d) || return 1
     trap 'rm -rf "$TEMP_DIR"' EXIT
     # Asset requests remain anonymous and ignore ambient curl configuration.
     if ! UPDATE_GITHUB_TOKEN= GITHUB_TOKEN= GH_TOKEN= curl -q --fail --silent --show-error --location "$download_url" -o "$TEMP_DIR/$archive_name"; then
@@ -689,16 +689,74 @@ prepare_download() {
     fi
 }
 
+assert_update_unlocked() {
+    local lock="$INSTALL_DIR/.sub2api-update.lock"
+    if [ -e "$lock" ] || [ -L "$lock" ]; then
+        print_error "Installation is locked; inspect retained owner/pending evidence before retrying: $lock"
+        return 1
+    fi
+}
+
 install_prepared_binary() {
-    mkdir -p "$INSTALL_DIR"
-    cp "$TEMP_DIR/sub2api" "$INSTALL_DIR/sub2api.new"
-    chmod +x "$INSTALL_DIR/sub2api.new"
-    mv -f "$INSTALL_DIR/sub2api.new" "$INSTALL_DIR/sub2api"
-    printf '%s\n' "$DISTRIBUTION" > "$INSTALL_DIR/.distribution"
-    print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
+    local downloaded_distribution="$DISTRIBUTION"
+    local lock="$INSTALL_DIR/.sub2api-update.lock" transaction had_record=false recovered=true
+    mkdir -p "$INSTALL_DIR" || return 1
+    if ! mkdir -m 700 "$lock"; then
+        print_error "Installation is locked; inspect retained owner/pending evidence: $lock"
+        return 1
+    fi
+    transaction=$(mktemp -d "$INSTALL_DIR/.update.XXXXXX") || { rmdir "$lock"; return 1; }
+    printf '%s\n' "$transaction" > "$lock/owner" || return 1
+    if [ -e "$INSTALL_DIR/sub2api" ] || ! select_distribution; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Existing installation must use the guarded upgrade path."
+        return 1
+    fi
+    if [ "$DISTRIBUTION" != "$downloaded_distribution" ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Release source changed after download; selected artifact was not installed."
+        return 1
+    fi
+    if [ -f "$INSTALL_DIR/.distribution" ]; then had_record=true; fi
+    if ! {
+        cp "$TEMP_DIR/sub2api" "$transaction/binary.new" &&
+        chmod +x "$transaction/binary.new" &&
+        { [ "$had_record" = false ] || cp -p "$INSTALL_DIR/.distribution" "$transaction/previous.distribution"; } &&
+        printf '%s\n' "$DISTRIBUTION" > "$transaction/distribution.new"
+    }; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rm -rf "$transaction"
+        return 1
+    fi
+    printf 'transaction=%s\nwas_active=false\nhad_record=%s\nnew_install=true\n' \
+        "$transaction" "$had_record" > "$lock/pending" || return 1
+    if mv "$transaction/binary.new" "$INSTALL_DIR/sub2api" &&
+        mv "$transaction/distribution.new" "$INSTALL_DIR/.distribution"; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        # Preserve a pre-existing source record as evidence; otherwise empty.
+        [ "$had_record" = true ] || rmdir "$transaction"
+        print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
+        return 0
+    fi
+    rm -f "$INSTALL_DIR/sub2api" || recovered=false
+    if [ "$had_record" = true ]; then
+        mv "$transaction/previous.distribution" "$INSTALL_DIR/.distribution" || recovered=false
+    else
+        rm -f "$INSTALL_DIR/.distribution" || recovered=false
+    fi
+    if [ "$recovered" = true ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rm -rf "$transaction"
+    else
+        print_error "Installation recovery incomplete; retain $lock and $transaction for operator repair."
+    fi
+    return 1
 }
 
 download_and_extract() {
+    assert_update_unlocked || return 1
     prepare_download || return 1
     install_prepared_binary
 }
@@ -898,12 +956,44 @@ confirm_service_running() {
     done
 }
 
+# The host CLI and dashboard share this directory lock. Never reclaim a held
+# lock by PID or age: retained owner/pending records require operator recovery.
+release_installation_lock() {
+    local lock=$1 owner=$2
+    [ "$(cat "$lock/owner" 2>/dev/null)" = "$owner" ] || return 1
+    { [ ! -e "$lock/pending" ] || rm "$lock/pending"; } &&
+        rm "$lock/owner" && rmdir "$lock"
+}
+
 # Replace only after every fallible preparation has completed beside the active
 # binary. Keep the old bytes, source record and service state as one recovery unit.
 replace_installed_binary() {
-    local transaction was_active=false had_record=false recovered=true
-    transaction=$(mktemp -d "$INSTALL_DIR/.update.XXXXXX") || return 1
+    local downloaded_distribution="$DISTRIBUTION"
+    local transaction was_active=false had_record=false had_api_backup=false recovered=true
+    local lock="$INSTALL_DIR/.sub2api-update.lock"
+    if ! mkdir -m 700 "$lock"; then
+        print_error "Installation is locked; inspect retained owner/pending evidence before retrying: $lock"
+        return 1
+    fi
+    transaction=$(mktemp -d "$INSTALL_DIR/.update.XXXXXX") || { rmdir "$lock"; return 1; }
+    if ! printf '%s\n' "$transaction" > "$lock/owner"; then
+        print_error "Cannot record installation ownership; inspect retained lock: $lock"
+        return 1
+    fi
+    # Source may have changed while this caller was downloading its artifact.
+    if ! select_distribution; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        return 1
+    fi
+    if [ "$DISTRIBUTION" != "$downloaded_distribution" ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Release source changed after download; selected artifact was not installed."
+        return 1
+    fi
     if [ -f "$INSTALL_DIR/.distribution" ]; then had_record=true; fi
+    if [ -e "$INSTALL_DIR/sub2api.backup" ]; then had_api_backup=true; fi
     if ! {
         cp "$TEMP_DIR/sub2api" "$transaction/binary.new" &&
         chmod +x "$transaction/binary.new" &&
@@ -913,6 +1003,7 @@ replace_installed_binary() {
         printf '%s\n' "$DISTRIBUTION" > "$transaction/distribution.new" &&
         chmod 644 "$transaction/distribution.new"
     }; then
+        release_installation_lock "$lock" "$transaction" || return 1
         rm -rf "$transaction"
         print_error "Update preparation failed; previous binary, source record and service are unchanged."
         return 1
@@ -922,16 +1013,27 @@ replace_installed_binary() {
     else
         local service_status=$?
         if [ "$service_status" -ne 3 ]; then
+            release_installation_lock "$lock" "$transaction" || return 1
             rm -rf "$transaction"
             print_error "Cannot determine previous service state; installation is unchanged."
             return 1
         fi
     fi
+    if ! printf 'transaction=%s\nwas_active=%s\nhad_record=%s\nhad_api_backup=%s\n' \
+        "$transaction" "$was_active" "$had_record" "$had_api_backup" > "$lock/pending"; then
+        print_error "Cannot persist update intent; installation unchanged, inspect retained lock: $lock"
+        return 1
+    fi
     if { [ "$was_active" = false ] || systemctl stop sub2api; } &&
+        { [ "$had_api_backup" = false ] || mv "$INSTALL_DIR/sub2api.backup" "$transaction/previous-api-backup"; } &&
         mv -f "$transaction/binary.new" "$INSTALL_DIR/sub2api" &&
         mv -f "$transaction/distribution.new" "$INSTALL_DIR/.distribution" &&
         { [ "$was_active" = false ] || { systemctl start sub2api && confirm_service_running; }; }; then
-        # Retain the rollback unit, including its original source record.
+        # Retain every predecessor, but expose no stale adjacent API rollback.
+        if ! release_installation_lock "$lock" "$transaction"; then
+            print_error "Update applied; lock cleanup incomplete, inspect $lock before another mutation."
+            return 1
+        fi
         print_info "Backup retained: $transaction/previous"
         print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
         return 0
@@ -945,20 +1047,28 @@ replace_installed_binary() {
     else
         rm -f "$INSTALL_DIR/.distribution" || recovered=false
     fi
+    if [ "$had_api_backup" = true ] && [ -e "$transaction/previous-api-backup" ]; then
+        mv "$transaction/previous-api-backup" "$INSTALL_DIR/sub2api.backup" || recovered=false
+    fi
     if [ "$was_active" = true ] && [ "$recovered" = true ]; then
         { systemctl start sub2api && confirm_service_running; } || recovered=false
     fi
     if [ "$recovered" = true ]; then
-        rm -rf "$transaction"
-        print_error "Update failed; restored previous binary, source record and service state."
+        if release_installation_lock "$lock" "$transaction"; then
+            rm -rf "$transaction"
+            print_error "Update failed; restored previous binary, source record and service state."
+        else
+            print_error "Update restored; lock cleanup incomplete, inspect $lock before another mutation."
+        fi
     else
-        print_error "Update failed and recovery is incomplete; inspect service state and retained recovery files at $transaction."
+        print_error "Update failed and recovery is incomplete; retain $lock and recovery files at $transaction for operator repair."
     fi
     return 1
 }
 
 # Upgrade function
 upgrade() {
+    assert_update_unlocked || return 1
     # Check if Sub2API is installed
     if [ ! -f "$INSTALL_DIR/sub2api" ]; then
         print_error "$(msg 'not_installed')"
@@ -983,6 +1093,7 @@ upgrade() {
 # Install specific version (for upgrade or rollback)
 # Requires: Sub2API must already be installed
 install_version() {
+    assert_update_unlocked || return 1
     local target_version="$1"
 
     # Check if Sub2API is installed

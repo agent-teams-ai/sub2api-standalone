@@ -29,6 +29,9 @@ class ReleaseMatrixTest(unittest.TestCase):
         self.addCleanup(os.chdir, self.previous)
         for name in ('.goreleaser.yaml', '.goreleaser.simple.yaml'):
             shutil.copyfile(ROOT / name, name)
+        Path('trusted-templates').mkdir()
+        for name in ('.goreleaser.yaml', '.goreleaser.simple.yaml'):
+            shutil.copyfile(ROOT / name, Path('trusted-templates') / name.removeprefix('.'))
         Path('backend/cmd/server').mkdir(parents=True)
         release.VERSION_FILE.write_text('9.8.7\n')
 
@@ -73,7 +76,7 @@ class ReleaseMatrixTest(unittest.TestCase):
         for simple in (False, True):
             with self.subTest(simple=simple):
                 original = release.config(simple)
-                release.generate_config(argparse.Namespace(mode='publish', simple=simple, output='publisher.yaml'))
+                release.generate_config(argparse.Namespace(mode='publish', simple=simple, templates='trusted-templates', output='publisher.yaml'))
                 data = yaml.safe_load(Path('publisher.yaml').read_text())
                 self.assertTrue(data['builds'][0]['skip'])
                 self.assertFalse(data['archives'])
@@ -85,6 +88,61 @@ class ReleaseMatrixTest(unittest.TestCase):
                     self.assertTrue(data['release']['skip_upload'])
                 else:
                     self.assertEqual(data['checksum']['extra_files'], data['release']['extra_files'])
+
+    def test_publisher_uses_captured_templates_instead_of_selected_source(self):
+        for simple in (False, True):
+            with self.subTest(simple=simple):
+                original = yaml.safe_load((Path('trusted-templates') / (release.SIMPLE_CONFIG if simple else release.FULL_CONFIG).name.removeprefix('.')).read_text())
+                (release.SIMPLE_CONFIG if simple else release.FULL_CONFIG).write_text('selected-source: [invalid yaml')
+                release.generate_config(argparse.Namespace(mode='publish', simple=simple, templates='trusted-templates', output='publisher.yaml'))
+                publisher = yaml.safe_load(Path('publisher.yaml').read_text())
+                self.assertEqual(publisher['release']['footer'], original['release']['footer'])
+                self.assertEqual(publisher['release']['header'], original['release']['header'])
+
+    def test_publisher_refuses_missing_or_malformed_captured_templates(self):
+        for simple in (False, True):
+            template = Path('trusted-templates') / (release.SIMPLE_CONFIG if simple else release.FULL_CONFIG).name.removeprefix('.')
+            original = template.read_text()
+            template.unlink()
+            with self.subTest(simple=simple, invalid='missing'):
+                with self.assertRaises(FileNotFoundError):
+                    release.generate_config(argparse.Namespace(mode='publish', simple=simple, templates='trusted-templates', output='publisher.yaml'))
+            template.write_text('invalid: [yaml')
+            with self.subTest(simple=simple, invalid='malformed'):
+                with self.assertRaises(yaml.YAMLError):
+                    release.generate_config(argparse.Namespace(mode='publish', simple=simple, templates='trusted-templates', output='publisher.yaml'))
+            for invalid in ({}, {'release': {}}, {'release': {'header': [], 'footer': '', 'github': {}}}):
+                template.write_text(yaml.safe_dump(invalid))
+                with self.subTest(simple=simple, invalid=invalid):
+                    with self.assertRaisesRegex(ValueError, 'invalid release section'):
+                        release.generate_config(argparse.Namespace(mode='publish', simple=simple, templates='trusted-templates', output='publisher.yaml'))
+            template.write_text(original)
+        with self.assertRaisesRegex(ValueError, 'requires captured workflow templates'):
+            release.generate_config(argparse.Namespace(mode='publish', simple=False, templates=None, output='publisher.yaml'))
+        self.assertFalse(Path('publisher.yaml').exists())
+
+    def test_workflow_captures_nonhidden_template_bytes_for_artifact_transport(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
+        preserve = next(step for step in workflow['jobs']['prepare']['steps']
+                        if step.get('name') == 'Preserve tooling for releases of older tags')
+        tools = Path('.github/release-tools')
+        tools.mkdir(parents=True)
+        (tools / 'tool.txt').write_text('fixture')
+        runner_temp = Path('runner-temp').resolve()
+        runner_temp.mkdir()
+        subprocess.run(['bash', '-c', preserve['run']],
+                       env={**os.environ, 'RUNNER_TEMP': str(runner_temp)}, check=True)
+        captured = runner_temp / 'release-tools'
+        for source in (release.FULL_CONFIG, release.SIMPLE_CONFIG):
+            transported = captured / source.name.removeprefix('.')
+            self.assertFalse(transported.name.startswith('.'))
+            self.assertEqual(transported.read_bytes(), source.read_bytes())
+            self.assertFalse((captured / source).exists())
+            source.write_text('selected source is not publisher authority')
+        for simple in (False, True):
+            release.generate_config(argparse.Namespace(mode='publish', simple=simple,
+                                                       templates=str(captured), output='publisher.yaml'))
+            self.assertIn('release', yaml.safe_load(Path('publisher.yaml').read_text()))
 
     def test_collect_and_verify_hash_and_source_binding(self):
         args = self.fixture_artifacts()
@@ -159,6 +217,51 @@ class ReleaseMatrixTest(unittest.TestCase):
         args.sha = 'a' * 12
         with self.assertRaisesRegex(ValueError, 'requires a full source SHA'):
             release.verify_binary_version(args)
+
+    def collected_executable(self, version='9.8.7', sha='a' * 40):
+        args = self.fixture_artifacts(True)
+        metadata = f'Sub2API {version} (commit: {sha}, built: 2026-12-26T16:00:00Z)'
+        binary_args = self.version_binary(metadata, stderr=True)
+        binary_bytes = Path(binary_args.path).read_bytes()
+        archive = Path(args.input) / release.archive_name(args.version, {'goos': 'linux', 'goarch': 'amd64'})
+        with tarfile.open(archive, 'w:gz') as out:
+            info = tarfile.TarInfo('sub2api')
+            info.size = len(binary_bytes)
+            info.mode = 0o755
+            out.addfile(info, io.BytesIO(binary_bytes))
+        manifest_path = Path(args.input) / 'manifest-linux-amd64.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['sha256'] = release.sha256(archive)
+        manifest_path.write_text(json.dumps(manifest))
+        return args, archive, manifest_path
+
+    def test_collected_binary_verification_uses_the_archive_publisher_verifies(self):
+        args, archive, _ = self.collected_executable()
+        digest = release.sha256(archive)
+        release.verify_collected_binary(args)
+        self.assertEqual(release.sha256(archive), digest)
+        release.verify(args)
+        archive.write_bytes(b'changed after metadata verification')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            release.verify(args)
+
+    def test_collected_binary_rejects_wrong_source_and_changed_bytes(self):
+        args, archive, manifest_path = self.collected_executable()
+        manifest = json.loads(manifest_path.read_text())
+        manifest['sha'] = 'b' * 40
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'provenance or checksum mismatch'):
+            release.verify_collected_binary(args)
+        manifest['sha'] = args.sha
+        manifest_path.write_text(json.dumps(manifest))
+        archive.write_bytes(b'not the collected archive')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            release.verify_collected_binary(args)
+
+    def test_collected_binary_rejects_matching_manifest_with_wrong_executable_metadata(self):
+        args, _, _ = self.collected_executable(version='9.8.6')
+        with self.assertRaisesRegex(ValueError, 'does not match preparation'):
+            release.verify_collected_binary(args)
 
     def test_plan_requires_a_tag_for_publication(self):
         args = argparse.Namespace(ref='main', dry_run=False, simple=False, immutable_only=True, notify=False, sync_version_file=False)
@@ -309,12 +412,20 @@ class ReleaseMatrixTest(unittest.TestCase):
             self.assertFalse(inputs[name]['default'])
         jobs = workflow['jobs']
         release_job = jobs['release']
-        steps = release_job['steps']
-        verification = next(i for i, step in enumerate(steps) if step.get('name') == 'Verify actual release binary version and source commit')
-        for i, step in enumerate(steps):
-            if step.get('name') in ('Login to GitHub Container Registry', 'Login to DockerHub', 'Build images and publish manifests'):
-                self.assertLess(verification, i)
-        self.assertIn('--path .release-context/amd64/sub2api --sha "$RELEASE_SHA" --version "$RELEASE_VERSION"', steps[verification]['run'])
+        self.assertFalse(any('verify-binary-version' in step.get('run', '') or 'verify-collected-binary' in step.get('run', '')
+                             for step in release_job['steps']))
+        build_job = jobs['build-binaries']
+        self.assertEqual(build_job['permissions'], {'contents': 'read'})
+        build_steps = build_job['steps']
+        checkout = next(step for step in build_steps if step.get('uses', '').startswith('actions/checkout@'))
+        self.assertFalse(checkout['with']['persist-credentials'])
+        collect = next(i for i, step in enumerate(build_steps) if step.get('name') == 'Verify and collect the target archive')
+        verification = next(i for i, step in enumerate(build_steps) if step.get('name') == 'Verify collected release binary version and source commit')
+        upload = next(i for i, step in enumerate(build_steps) if step.get('uses', '').startswith('actions/upload-artifact@'))
+        self.assertLess(collect, verification)
+        self.assertLess(verification, upload)
+        self.assertEqual(build_steps[verification]['if'], "${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}")
+        self.assertIn('verify-collected-binary --input matrix-output --sha "$RELEASE_SHA" --version "$RELEASE_VERSION"', build_steps[verification]['run'])
         self.assertEqual(release_job['env']['RELEASE_IMAGE'], '${{ needs.prepare.outputs.image }}')
         notification = next(step for step in release_job['steps'] if step.get('name') == 'Send Telegram Notification')
         self.assertIn("env.DRY_RUN != 'true'", notification['if'])
@@ -328,6 +439,8 @@ class ReleaseMatrixTest(unittest.TestCase):
                 self.assertIn("env.DRY_RUN != 'true'", step['if'])
         publisher = next(step for step in release_job['steps'] if step.get('name') == 'Publish existing archives and release notes')
         self.assertIn("env.DRY_RUN == 'true' && '--snapshot --skip=publish,announce'", publisher['with']['args'])
+        publication_config = next(step for step in release_job['steps'] if step.get('name') == 'Prepare publication-only GoReleaser config')
+        self.assertIn('--templates "$RUNNER_TEMP/release-tools"', publication_config['run'])
 
 if __name__ == '__main__':
     unittest.main()

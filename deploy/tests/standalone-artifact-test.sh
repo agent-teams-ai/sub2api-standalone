@@ -49,10 +49,28 @@ reject_preserving() {
     [ "$(cat "$WORK/install/sub2api")" = old-binary ] || { echo "Changed prior install: $1" >&2; exit 1; }
     [ ! -e "$WORK/install/sub2api.new" ] || exit 1
 }
+# prepare_download is deliberately called under || by its caller. A failed
+# temporary directory must still stop before any network download or root write.
+reset_install
+: > "$CURL_LOG"
+if bash -c '
+    source <(sed "\$d" "$1")
+    INSTALL_DIR=$2; OS=linux; ARCH=amd64; LATEST_VERSION=v1.2.3
+    mktemp() { return 1; }
+    download_and_extract || exit 1
+' bash "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/mktemp-output" 2>&1; then
+    echo 'Accepted temporary-directory failure' >&2; exit 1
+fi
+[ ! -s "$CURL_LOG" ] || { echo 'Downloaded after temporary-directory failure' >&2; exit 1; }
+[ "$(cat "$WORK/install/sub2api")" = old-binary ]
 make_archive 1.2.3 "$REVISION"
 reset_install
+rm "$WORK/install/sub2api"
 run_install >/dev/null
 "$WORK/install/sub2api" --version 2>&1 | grep -Fq "commit: $REVISION,"
+if run_install > "$WORK/fresh-repeat" 2>&1; then echo 'Fresh path overwrote an existing installation' >&2; exit 1; fi
+"$WORK/install/sub2api" --version 2>&1 | grep -Fq "commit: $REVISION,"
+[ ! -e "$WORK/install/.sub2api-update.lock" ]
 reported_version=$(bash -c 'source <(sed "\$d" "$1"); INSTALL_DIR=$2; get_current_version' bash "$ROOT/deploy/install.sh" "$WORK/install")
 [ "$reported_version" = 1.2.3 ] || { echo "Dated stderr version parsed as $reported_version" >&2; exit 1; }
 if bash -c '
@@ -158,6 +176,10 @@ chmod() {
 }
 chown() {
     log stage-chown
+    if [ "${HOLD_UPDATE:-}" = yes ]; then
+        touch "$INSTALL_DIR/holding-update"
+        while [ ! -e "$INSTALL_DIR/release-update" ]; do /bin/sleep 0.05; done
+    fi
     if fail_once stage-chown; then return 1; fi
     # The fixture has no system service identity; file custody stays with the test user.
 }
@@ -169,7 +191,8 @@ mv() {
     esac
     log "$phase"
     if fail_once "$phase"; then return 1; fi
-    command mv "$@"
+    command mv "$@" || return 1
+    if [ "$phase" = rename-record ] && [ "$FAIL_POINT" = interrupt-after-rename ]; then kill -TERM "$BASHPID"; fi
 }
 sleep() { :; }
 systemctl() {
@@ -182,6 +205,7 @@ systemctl() {
         stop)
             log stop
             printf inactive > "$INSTALL_DIR/service-state"
+            if [ "$FAIL_POINT" = interrupt ]; then kill -TERM "$BASHPID"; fi
             if fail_once stop; then return 1; fi ;;
         start)
             log start
@@ -256,4 +280,100 @@ for caller in default install; do
     [ "$(cat "$WORK/install/.distribution")" = upstream ]
     [ "$(cat "$WORK/install/service-state")" = active ]
 done
-printf 'Standalone archive integrity, guarded update transaction, service-state and caller recovery checks passed.\n'
+# Empty Go-held locks and a concurrent CLI both exclude a second writer.
+reset_install
+mkdir "$WORK/install/.sub2api-update.lock"
+: > "$SERVICE_LOG"
+if FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/held-lock-output" 2>&1; then exit 1; fi
+grep -q 'Installation is locked' "$WORK/held-lock-output"
+[ ! -s "$SERVICE_LOG" ]
+rmdir "$WORK/install/.sub2api-update.lock"
+rm -f "$WORK/install/holding-update" "$WORK/install/release-update" "$WORK/install/fault-used" "$WORK/install/started-new"
+printf active > "$WORK/install/service-state"
+HOLD_UPDATE=yes FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/concurrent-first" 2>&1 &
+first_pid=$!
+for attempt in {1..100}; do
+    [ ! -e "$WORK/install/holding-update" ] || break
+    /bin/sleep 0.05
+done
+[ -e "$WORK/install/holding-update" ] || { echo 'First update never reached held stage' >&2; exit 1; }
+if FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/concurrent-second" 2>&1; then exit 1; fi
+grep -q 'Installation is locked' "$WORK/concurrent-second"
+touch "$WORK/install/release-update"
+wait "$first_pid"
+[ ! -e "$WORK/install/.sub2api-update.lock" ]
+# Interrupted mutation keeps the original active state and refuses a blind retry.
+reset_install
+rm -f "$WORK/install/fault-used" "$WORK/install/started-new"
+printf active > "$WORK/install/service-state"
+: > "$SERVICE_LOG"
+if FAIL_POINT=interrupt bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/interrupted-output" 2>&1; then exit 1; fi
+lock="$WORK/install/.sub2api-update.lock"
+[ -f "$lock/owner" ] && [ -f "$lock/pending" ]
+grep -Fxq was_active=true "$lock/pending"
+transaction=$(cat "$lock/owner")
+[ "$(cat "$transaction/previous")" = old-binary ]
+[ "$(cat "$WORK/install/service-state")" = inactive ]
+if FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/interrupted-retry" 2>&1; then exit 1; fi
+grep -q 'Installation is locked' "$WORK/interrupted-retry"
+[ "$(grep -c '^stop$' "$SERVICE_LOG")" -eq 1 ]
+# Only this fixture's owner performs manual recovery; there is no takeover API.
+rm "$lock/pending" "$lock/owner"
+rmdir "$lock"
+printf active > "$WORK/install/service-state"
+# An interruption after both renames must also refuse the same-version shortcut.
+reset_install
+rm -f "$WORK/install/fault-used" "$WORK/install/started-new"
+printf active > "$WORK/install/service-state"
+if FAIL_POINT=interrupt-after-rename bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/interrupted-renamed" 2>&1; then exit 1; fi
+[ "$(cat "$WORK/install/service-state")" = inactive ]
+if FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/interrupted-same-version" 2>&1; then exit 1; fi
+grep -q 'Installation is locked' "$WORK/interrupted-same-version"
+lock="$WORK/install/.sub2api-update.lock"
+rm "$lock/pending" "$lock/owner"
+rmdir "$lock"
+# Preserve a legacy API backup without exposing it as the CLI's predecessor.
+for point in rename-record none; do
+    reset_install
+    printf stale-api-backup > "$WORK/install/sub2api.backup"
+    rm -f "$WORK/install/fault-used" "$WORK/install/started-new"
+    printf active > "$WORK/install/service-state"
+    if FAIL_POINT="$point" bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "$WORK/install" > "$WORK/backup-$point" 2>&1; then
+        [ "$point" = none ] || exit 1
+        [ ! -e "$WORK/install/sub2api.backup" ]
+        transaction=$(sed -n 's/.*Backup retained: \(.*\)\/previous.*/\1/p' "$WORK/backup-$point")
+        [ "$(cat "$transaction/previous-api-backup")" = stale-api-backup ]
+        [ "$(cat "$transaction/previous")" = old-binary ]
+    else
+        [ "$point" != none ] || exit 1
+        [ "$(cat "$WORK/install/sub2api.backup")" = stale-api-backup ]
+        [ "$(cat "$WORK/install/sub2api")" = old-binary ]
+    fi
+    [ ! -e "$WORK/install/.sub2api-update.lock" ]
+done
+# A source record changed after an anonymous download is not authority to relabel
+# those bytes. Both placement routes must refuse before copying or stopping.
+make_archive 1.2.3 "$REVISION"
+for route in existing fresh; do
+    reset_install
+    [ "$route" != fresh ] || rm "$WORK/install/sub2api"
+    : > "$SERVICE_LOG"
+    if SUB2API_DISTRIBUTION= bash -c '
+        source <(sed "\$d" "$1")
+        INSTALL_DIR=$2; OS=linux; ARCH=amd64; LATEST_VERSION=v1.2.3
+        prepare_download || exit 1
+        printf upstream > "$INSTALL_DIR/.distribution"
+        cp() { printf copy >> "$SERVICE_LOG"; command cp "$@"; }
+        systemctl() { printf service >> "$SERVICE_LOG"; return 0; }
+        chown() { :; }
+        if [ "$3" = fresh ]; then install_prepared_binary; else replace_installed_binary; fi
+    ' bash "$ROOT/deploy/install.sh" "$WORK/install" "$route" > "$WORK/source-race-$route" 2>&1; then
+        echo "Relabeled downloaded bytes after source change: $route" >&2; exit 1
+    fi
+    grep -q 'Release source changed after download' "$WORK/source-race-$route"
+    [ ! -s "$SERVICE_LOG" ]
+    [ "$(cat "$WORK/install/.distribution")" = upstream ]
+    if [ "$route" = fresh ]; then [ ! -e "$WORK/install/sub2api" ]; else [ "$(cat "$WORK/install/sub2api")" = old-binary ]; fi
+    [ ! -e "$WORK/install/.sub2api-update.lock" ]
+done
+printf 'Standalone archive integrity, source race, update exclusion, interrupted refusal and predecessor checks passed.\n'

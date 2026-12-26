@@ -37,11 +37,19 @@ From the exact source checkout, run Bash 4+ with `SUB2API_SOURCE_REVISION` expor
 
 ```bash
 # Set SELECTED_VERSION and SUB2API_SOURCE_REVISION from qualified release evidence.
-sudo env SUB2API_SOURCE_REVISION="$SUB2API_SOURCE_REVISION" \
+sudo env SUB2API_DISTRIBUTION=standalone SUB2API_SOURCE_REVISION="$SUB2API_SOURCE_REVISION" \
   bash deploy/install.sh install -v "$SELECTED_VERSION"
 ```
 
 The installer fetches only Standalone URLs, verifies the exact checksum row and bytes, checks the binary's reported version and full source commit, then installs it. It stages the new binary, ownership and source record and backs up the old binary and record before stopping the previous service. A failed mutation or bounded service-start confirmation restores both and the previous active/inactive state. The service check observes the systemd process state; it does not establish HTTP readiness or application E2E. Successful upgrades retain the backup directory reported by the installer; incomplete recovery retains it for operator repair. The source record prevents a later implicit source change. Preserve the checksum, version and commit with deployment evidence. Updating or rolling back a Standalone archive requires the same explicit version/source selection.
+
+The host installer and binary dashboard mutations share `.sub2api-update.lock` beside the executable. A held lock is never reclaimed automatically. An interrupted CLI update retains `owner` and `pending` records with its transaction path and original service state; a retry refuses even when the installed version already matches the requested version. The operator must inspect the installed bytes/source record, retained predecessor and actual unit state, reconcile or restore the interrupted operation, and verify the result before removing only the owned records and empty lock. Do not delete recovery evidence or guess that an inactive unit was intentionally stopped. This lock coordinates supported update writers, not arbitrary filesystem edits or the separate destructive uninstall procedure.
+
+A successful CLI upgrade retains any older adjacent `sub2api.backup` in the reported transaction as `previous-api-backup`, alongside the immediate predecessor `previous`. It no longer exposes the older backup as the dashboard's unversioned predecessor. A handled failed upgrade restores the prior adjacent backup unchanged. Use an eligible explicit release version or operator recovery from the retained CLI unit for a host-managed rollback.
+
+Dashboard updates likewise retain an older adjacent backup in a `.sub2api-backup-*` directory before creating the immediate `.backup` predecessor. Incomplete file restoration leaves the shared lock for operator repair. Backup retention is operator-owned; these workflows do not silently delete previous backup bytes.
+
+Only artifacts from the exact source qualified by the current CI and Gateway lanes are supported for the organization path. Checksums and version/source metadata alone do not establish the update-owner behavior. Pre-S1 historical source/archives are not qualified for this deployment or rollback model; the release owner must compare preparation and the tag target to the accepted source before publication. This first publication has no qualified historical release to offer as a fallback.
 
 ## Existing upstream installations
 

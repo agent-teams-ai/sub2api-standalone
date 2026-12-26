@@ -418,7 +418,7 @@ prepare_environment() {
     [[ -n "${APP_IMAGE}" ]] || APP_IMAGE="$(read_env_value SUB2API_IMAGE)"
     distribution="$(read_env_value SUB2API_DISTRIBUTION)"
     # An existing explicit upstream image remains upstream until its owner changes it.
-    if [[ -z "${distribution}" && "${APP_IMAGE}" == weishaw/sub2api:* ]]; then
+    if [[ -z "${distribution}" && "${APP_IMAGE}" =~ ^(docker\.io/)?weishaw/sub2api(:[^[:space:]]+|@sha256:[a-fA-F0-9]{64})?$ ]]; then
         distribution=upstream
     fi
     distribution="${distribution:-standalone}"
@@ -743,6 +743,11 @@ cmd_up() {
 
     ensure_system
     prepare_environment
+    start_prepared_stack "$recreate"
+}
+
+start_prepared_stack() {
+    local recreate=$1
     preflight_stack_ownership
     ensure_network
     ensure_volume "${APP_VOLUME}"
@@ -789,8 +794,11 @@ cmd_down() {
 }
 
 cmd_restart() {
+    # Validate and retain the selected configuration before stopping any service.
+    ensure_system
+    prepare_environment
     cmd_down
-    cmd_up
+    start_prepared_stack false
 }
 
 print_container_status() {

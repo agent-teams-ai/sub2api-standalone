@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 
 import yaml
@@ -20,8 +21,11 @@ VERSION_FILE = Path('backend/cmd/server/VERSION')
 VERSION_RE = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?')
 
 
-def config(simple=False):
-    return yaml.safe_load((SIMPLE_CONFIG if simple else FULL_CONFIG).read_text())
+def config(simple=False, *, captured_directory=None):
+    path = SIMPLE_CONFIG if simple else FULL_CONFIG
+    if captured_directory is not None:
+        path = captured_directory / path.name.removeprefix('.')
+    return yaml.safe_load(path.read_text())
 
 
 def targets(simple=False):
@@ -86,7 +90,18 @@ def plan(args):
 
 
 def generate_config(args):
-    data = config(args.simple if args.mode == 'publish' else False)
+    if args.mode == 'publish':
+        if not args.templates:
+            raise ValueError('publication requires captured workflow templates')
+        data = config(args.simple, captured_directory=Path(args.templates))
+        release = data.get('release') if isinstance(data, dict) else None
+        if (not isinstance(release, dict)
+                or not all(isinstance(release.get(key), str) for key in ('header', 'footer'))
+                or not isinstance(release.get('github'), dict)
+                or not all(isinstance(release['github'].get(key), str) for key in ('owner', 'name'))):
+            raise ValueError('captured workflow template has an invalid release section')
+    else:
+        data = config()
     data['snapshot'] = {'version_template': '{{ .Env.RELEASE_VERSION }}'}
     data['dockers'] = []
     data['docker_manifests'] = []
@@ -143,6 +158,16 @@ def verify(args):
         raise ValueError('missing or unexpected release artifacts')
 
 
+def extract_binary(archive_path, binary_path):
+    with tarfile.open(archive_path, 'r:gz') as archive:
+        members = [member for member in archive.getmembers() if member.name in ('sub2api', './sub2api')]
+        if len(members) != 1 or not members[0].isfile():
+            raise ValueError('archive must contain one regular sub2api binary')
+        with archive.extractfile(members[0]) as source, binary_path.open('wb') as output:
+            shutil.copyfileobj(source, output)
+    binary_path.chmod(0o755)
+
+
 def contexts(args):
     verify(args)
     for target in targets(args.simple):
@@ -150,13 +175,7 @@ def contexts(args):
             continue
         dest = Path(args.output) / target['goarch']
         dest.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(Path(args.input) / archive_name(args.version, target), 'r:gz') as archive:
-            members = [member for member in archive.getmembers() if member.name in ('sub2api', './sub2api')]
-            if len(members) != 1 or not members[0].isfile():
-                raise ValueError('archive must contain one regular sub2api binary')
-            with archive.extractfile(members[0]) as source, (dest / 'sub2api').open('wb') as output:
-                shutil.copyfileobj(source, output)
-        (dest / 'sub2api').chmod(0o755)
+        extract_binary(Path(args.input) / archive_name(args.version, target), dest / 'sub2api')
         shutil.copy2('Dockerfile.goreleaser', dest / 'Dockerfile')
         (dest / 'deploy').mkdir(exist_ok=True)
         shutil.copy2('deploy/docker-entrypoint.sh', dest / 'deploy/docker-entrypoint.sh')
@@ -178,6 +197,23 @@ def verify_binary_version(args):
     print(json.dumps({'verified_binary': str(Path(args.path)), 'sha': args.sha, 'version': args.version}))
 
 
+def verify_collected_binary(args):
+    # This runs in the read-only Linux/amd64 build lane before its artifact is
+    # uploaded. The publisher later re-verifies these same archive/manifest bytes.
+    verify(argparse.Namespace(input=args.input, version=args.version, sha=args.sha, simple=True))
+    archive = Path(args.input) / archive_name(args.version, {'goos': 'linux', 'goarch': 'amd64'})
+    digest = sha256(archive)
+    with tempfile.TemporaryDirectory(prefix='release-binary-version-') as directory:
+        binary = Path(directory) / 'sub2api'
+        extract_binary(archive, binary)
+        verify_binary_version(argparse.Namespace(path=str(binary), version=args.version, sha=args.sha))
+    verify(argparse.Namespace(input=args.input, version=args.version, sha=args.sha, simple=True))
+    if sha256(archive) != digest:
+        raise ValueError('collected archive changed during binary verification')
+    print(json.dumps({'verified_archive': str(archive), 'sha256': digest,
+                      'sha': args.sha, 'version': args.version}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -194,6 +230,7 @@ def main():
     p.add_argument('--goos')
     p.add_argument('--goarch')
     p.add_argument('--simple', action='store_true')
+    p.add_argument('--templates', help='Captured workflow templates; required for publication')
     p.add_argument('--output', required=True)
     p.set_defaults(run=generate_config)
     p = commands.add_parser('collect')
@@ -204,6 +241,10 @@ def main():
     for arg in ('path', 'sha', 'version'):
         p.add_argument('--' + arg, required=True)
     p.set_defaults(run=verify_binary_version)
+    p = commands.add_parser('verify-collected-binary')
+    for arg in ('input', 'sha', 'version'):
+        p.add_argument('--' + arg, required=True)
+    p.set_defaults(run=verify_collected_binary)
     for command, handler in [('verify', verify), ('contexts', contexts)]:
         p = commands.add_parser(command)
         for arg in ('version', 'sha', 'input'):

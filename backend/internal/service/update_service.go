@@ -8,9 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -26,6 +27,8 @@ import (
 
 var (
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
+	ErrUpdateInstallationLocked  = infraerrors.Conflict("UPDATE_INSTALLATION_LOCKED", "installation update or recovery is in progress; reconcile its retained update lock before retrying")
+	ErrUpdateSourceChanged       = infraerrors.Conflict("UPDATE_SOURCE_CHANGED", "installed distribution changed; preserve it and restart before another dashboard update")
 	ErrUpdateManagedExternally   = infraerrors.Conflict("UPDATE_MANAGED_EXTERNALLY", "update this installation through its container or source deployment owner")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
 )
@@ -35,10 +38,6 @@ const (
 	updateCacheTTL = 1200 // 20 minutes
 	githubRepo     = "agent-teams-ai/sub2api-standalone"
 	upstreamRepo   = "Wei-Shaw/sub2api"
-
-	// Security: allowed download domains for updates
-	allowedDownloadHost = "github.com"
-	allowedAssetHost    = "objects.githubusercontent.com"
 
 	// Security: max download size (500MB)
 	maxDownloadSize = 500 * 1024 * 1024
@@ -238,9 +237,6 @@ func (s *UpdateService) decorateInfo(info *UpdateInfo) *UpdateInfo {
 	info.BuildType = s.buildType
 	info.Repository = s.repository
 	info.UpdateMode = s.updateMode
-	if s.updateMode == "container" && !strings.HasPrefix(info.Warning, "Container updates") {
-		info.Warning = "Container updates and rollback are managed by the deployment owner; select a verified image digest there. " + info.Warning
-	}
 	return info
 }
 
@@ -280,7 +276,7 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, 
 }
 
 // installReleaseAssets stages and verifies an artifact before replacing its target.
-func (s *UpdateService) installReleaseAssets(ctx context.Context, version string, releaseAssets []Asset, exePath string) error {
+func (s *UpdateService) installReleaseAssets(ctx context.Context, version string, releaseAssets []Asset, exePath string) (resultErr error) {
 	archive, checksum, err := s.releaseAssets(version, releaseAssets)
 	if err != nil {
 		return err
@@ -290,6 +286,20 @@ func (s *UpdateService) installReleaseAssets(ctx context.Context, version string
 	exePath, err = filepath.EvalSymlinks(exePath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve symlinks: %w", err)
+	}
+
+	releaseLock, err := acquireInstallationUpdateLock(exePath)
+	if err != nil {
+		return err
+	}
+	retainLock := false
+	defer func() {
+		if !retainLock {
+			resultErr = errors.Join(resultErr, releaseLock())
+		}
+	}()
+	if err := s.validateInstallationDistribution(exePath); err != nil {
+		return err
 	}
 
 	exeDir := filepath.Dir(exePath)
@@ -340,30 +350,97 @@ func (s *UpdateService) installReleaseAssets(ctx context.Context, version string
 	// If step 2 fails, restore backup
 	backupPath := exePath + ".backup"
 
-	// Remove old backup if exists
-	_ = os.Remove(backupPath)
+	// Retain an older predecessor instead of silently deleting its bytes.
+	var archivedBackup, backupDirectory string
+	if info, err := os.Lstat(backupPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("existing backup requires operator recovery before update")
+		}
+		backupDirectory, err = os.MkdirTemp(exeDir, ".sub2api-backup-*")
+		if err != nil {
+			return fmt.Errorf("cannot retain existing backup: %w", err)
+		}
+		archivedBackup = filepath.Join(backupDirectory, "previous.backup")
+		if err := os.Rename(backupPath, archivedBackup); err != nil {
+			_ = os.Remove(backupDirectory)
+			return fmt.Errorf("cannot archive existing backup: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect existing backup: %w", err)
+	}
+	restoreArchivedBackup := func() error {
+		if archivedBackup == "" {
+			return nil
+		}
+		if err := os.Rename(archivedBackup, backupPath); err != nil {
+			retainLock = true
+			return fmt.Errorf("previous backup remains at %s; operator recovery required: %w", archivedBackup, err)
+		}
+		return os.Remove(backupDirectory)
+	}
 
 	// Step 1: Move current binary to backup
 	if err := os.Rename(exePath, backupPath); err != nil {
-		return fmt.Errorf("backup failed: %w", err)
+		return errors.Join(fmt.Errorf("backup failed: %w", err), restoreArchivedBackup())
 	}
 
 	// Step 2: Move new binary to target location (atomic, same filesystem)
 	if err := os.Rename(newBinaryPath, exePath); err != nil {
 		// Restore backup on failure
 		if restoreErr := os.Rename(backupPath, exePath); restoreErr != nil {
+			retainLock = true
 			return fmt.Errorf("replace failed and restore failed: %w (restore error: %v)", err, restoreErr)
 		}
-		return fmt.Errorf("replace failed (restored backup): %w", err)
+		return errors.Join(fmt.Errorf("replace failed (restored backup): %w", err), restoreArchivedBackup())
 	}
 
 	// Success - backup file is kept for rollback capability
-	// It will be cleaned up on next successful update
+	// An older predecessor, if present, remains in backupDirectory for the owner.
 	return nil
 }
 
+func (s *UpdateService) validateInstallationDistribution(executable string) error {
+	recorded := recordedDistribution(executable)
+	if recorded == "" || recorded == "standalone" && s.repository == githubRepo || recorded == "upstream" && s.repository == upstreamRepo {
+		return nil
+	}
+	return ErrUpdateSourceChanged
+}
+
+// The host installer and dashboard serialize physical binary writes through the
+// same directory. Interrupted owners leave it for explicit operator recovery.
+// Neither caller guesses whether an existing lock is stale.
+func acquireInstallationUpdateLock(executable string) (func() error, error) {
+	path := filepath.Join(filepath.Dir(executable), ".sub2api-update.lock")
+	if err := os.Mkdir(path, 0700); err != nil {
+		if os.IsExist(err) {
+			return nil, ErrUpdateInstallationLocked
+		}
+		return nil, fmt.Errorf("cannot acquire installation update lock: %w", err)
+	}
+	owned, err := os.Lstat(path)
+	if err != nil || !owned.IsDir() {
+		return nil, fmt.Errorf("cannot identify installation update lock; operator recovery required")
+	}
+	var once sync.Once
+	var releaseErr error
+	return func() error {
+		once.Do(func() {
+			current, err := os.Lstat(path)
+			if err != nil || !os.SameFile(owned, current) {
+				releaseErr = fmt.Errorf("installation update lock identity changed; operator recovery required")
+				return
+			}
+			if err := os.Remove(path); err != nil {
+				releaseErr = fmt.Errorf("installation update lock requires operator recovery: %w", err)
+			}
+		})
+		return releaseErr
+	}, nil
+}
+
 // Rollback restores the previous version
-func (s *UpdateService) Rollback() error {
+func (s *UpdateService) Rollback() (resultErr error) {
 	if s.updateMode != "binary" {
 		return ErrUpdateManagedExternally
 	}
@@ -374,6 +451,15 @@ func (s *UpdateService) Rollback() error {
 	exePath, err = filepath.EvalSymlinks(exePath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve symlinks: %w", err)
+	}
+
+	releaseLock, err := acquireInstallationUpdateLock(exePath)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, releaseLock()) }()
+	if err := s.validateInstallationDistribution(exePath); err != nil {
+		return err
 	}
 
 	backupFile := exePath + ".backup"
@@ -591,32 +677,6 @@ func (s *UpdateService) getArchiveName() string {
 	osName := runtime.GOOS
 	arch := runtime.GOARCH
 	return fmt.Sprintf("%s_%s", osName, arch)
-}
-
-// validateDownloadURL checks if the URL is from an allowed domain
-// SECURITY: This prevents SSRF and ensures downloads only come from trusted GitHub domains
-func validateDownloadURL(rawURL string) error {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-
-	// Must be HTTPS
-	if parsedURL.Scheme != "https" {
-		return fmt.Errorf("only HTTPS URLs are allowed")
-	}
-
-	// Check against allowed hosts
-	host := parsedURL.Host
-	// GitHub release URLs can be from github.com or objects.githubusercontent.com
-	if host != allowedDownloadHost &&
-		!strings.HasSuffix(host, "."+allowedDownloadHost) &&
-		host != allowedAssetHost &&
-		!strings.HasSuffix(host, "."+allowedAssetHost) {
-		return fmt.Errorf("download from untrusted host: %s", host)
-	}
-
-	return nil
 }
 
 func (s *UpdateService) verifyChecksum(ctx context.Context, filePath, checksumURL string) error {

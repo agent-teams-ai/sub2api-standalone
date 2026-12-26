@@ -12,7 +12,7 @@ const state = vi.hoisted(() => ({
   buildType: 'release',
   updateMode: 'container',
   updateRepository: 'agent-teams-ai/sub2api-standalone',
-  updateWarning: 'Container updates are managed by the deployment owner',
+  updateWarning: '',
   fetchVersion: vi.fn(),
   clearVersionCache: vi.fn()
 }))
@@ -37,7 +37,7 @@ vi.mock('@/api/admin/system', () => ({
 let cleanup: (() => void) | undefined
 beforeEach(() => {
   state.updateMode = 'container'
-  state.updateWarning = 'Container updates are managed by the deployment owner'
+  state.updateWarning = ''
   state.hasUpdate = true
   vi.clearAllMocks()
 })
@@ -54,7 +54,7 @@ async function openBadge() {
 describe('VersionBadge distribution ownership', () => {
   it('shows container owner guidance without binary update controls or upstream links', async () => {
     const wrapper = await openBadge()
-    expect(wrapper.text()).toContain(state.updateWarning)
+    expect(wrapper.text()).not.toContain('version.checkUnavailable')
     expect(wrapper.text()).toContain('version.containerModeHint')
     expect(wrapper.text()).not.toContain('version.updateNow')
     expect(wrapper.findAll('a').some(link => link.attributes('href')?.includes('sub2api-standalone'))).toBe(true)

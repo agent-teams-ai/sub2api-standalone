@@ -114,6 +114,7 @@
                 </p>
               </div>
 
+              <p v-if="appStore.updateMode === 'container'" class="mb-3 text-xs text-blue-600 dark:text-blue-400">{{ t('version.containerModeHint') }}</p>
               <p v-if="updateWarning" role="status" class="mb-3 text-xs text-amber-700 dark:text-amber-400">{{ updateWarning }}</p>
               <a v-if="!isUpstream" :href="STANDALONE_GUIDE" target="_blank" rel="noopener noreferrer" class="mb-3 block text-xs text-primary-600">{{ t('version.deploymentGuide') }}</a>
 
