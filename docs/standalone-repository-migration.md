@@ -1,6 +1,17 @@
 # Sub2API standalone repository: safe CI experiment and cutover
 
-**Status: executed on 2026-11-21.** `agent-teams-ai/sub2api-standalone` was created by the probe below (`fork: false`), received `main` at `14f500eb4db78b47b5d028a8a811ec62b348ac92` and the sync branch at `791d466202eb0980f748e2e92d84e5041d7071e0` with unchanged SHAs and Git tree, and ordinary `push` and `pull_request` workflows run there. The sync continues as [sub2api-standalone#1](https://github.com/agent-teams-ai/sub2api-standalone/pull/1), which links back to [sub2api#106](https://github.com/agent-teams-ai/sub2api/pull/106). Do not archive or rename `agent-teams-ai/sub2api`: it stays readable for history, old PRs and branches.
+**Status: executed on 2026-11-21.** `agent-teams-ai/sub2api-standalone` was created by the probe below (`fork: false`), received `main` at `14f500eb4db78b47b5d028a8a811ec62b348ac92` and the sync branch at `791d466202eb0980f748e2e92d84e5041d7071e0` with unchanged SHAs and Git tree, and ordinary `push` and `pull_request` workflows run there. The sync was transferred to [sub2api-standalone#1](https://github.com/agent-teams-ai/sub2api-standalone/pull/1), which links back to [sub2api#106](https://github.com/agent-teams-ai/sub2api/pull/106). `agent-teams-ai/sub2api` is now archived and retained for history, old PRs and branches. Preserve those URLs and evidence.
+
+## Current source and deployment boundaries
+
+As checked on 2026-12-26, [Sub2API Standalone](https://github.com/agent-teams-ai/sub2api-standalone) is the active organization source. The [archived fork](https://github.com/agent-teams-ai/sub2api) redirects readers there. Upstream remains [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api). Its Go module path and historical commit/PR links remain valid provenance.
+
+- Preserve the archived fork, branches and review evidence, including the explicitly retained [ReviewRouter fixture PR #89](https://github.com/agent-teams-ai/sub2api/pull/89). It is not pending application work to merge or delete.
+- The [release image tooling](../.github/release-tools/release-images.sh) targets `ghcr.io/agent-teams-ai/sub2api` and optionally the configured Docker Hub user's `sub2api` image. The image name alone does not identify the source repository or prove publication. The tooling sets source and revision labels from the selected repository and commit.
+- The checked-in [Compose](../deploy/docker-compose.yml), [local Compose](../deploy/docker-compose.local.yml) and [standalone Compose](../deploy/docker-compose.standalone.yml) manifests default to `weishaw/sub2api:latest`. The [dashboard updater](../backend/internal/service/update_service.go) selects `Wei-Shaw/sub2api` releases. These upstream defaults do not select this organization's customized engine. The README's upstream install/download examples retain the same distinction.
+- For an organization deployment, select an artifact built from the intended standalone commit and record its immutable digest or binary checksum and source revision. Verify the running artifact and required native Gateway behavior through the owning deployment qualification. A source cutover, image name, successful source CI or this document does not prove publication, installation, activation or live compatibility. This documentation refresh did not verify or change a running deployment.
+
+The sections below preserve the November trial identity, procedure and promotion gates. They describe that completed migration experiment, not instructions to recreate it or restore the archived fork as the current source. Resolve current repository state before reusing its probe script.
 
 ## Why test this
 
@@ -50,4 +61,4 @@ The trial **only** tests whether actual GitHub Actions `CI`, `Security Scan` and
 - For each developer clone after successful promotion, set `origin` to the new standalone repo, and **set or add** `upstream` to `https://github.com/Wei-Shaw/sub2api.git`. An existing `upstream` must use `git remote set-url upstream https://github.com/Wei-Shaw/sub2api.git`; if absent, use `git remote add upstream https://github.com/Wei-Shaw/sub2api.git`. Git remotes are local configuration and do **not** restore GitHub's `forked from` UI relation or auto-sync.
 - Repoint dependencies and CI references, then mark the old fork's description/README **deprecated** while keeping it available for historical links. Do not detach/delete its fork network, which could discard GitHub metadata.
 
-If new non-fork Actions also fail to start, **do not migrate or deprecate**: investigate repository/organization Actions policy. The old repository remains canonical until a fully qualified cutover.
+If new non-fork Actions also fail to start, **do not migrate or deprecate**: investigate repository/organization Actions policy. During the original trial, the old repository remained canonical until a fully qualified cutover. The current source is identified above.

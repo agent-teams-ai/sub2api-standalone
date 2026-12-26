@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Development and CI for the organization-owned engine live in [agent-teams-ai/sub2api-standalone](https://github.com/agent-teams-ai/sub2api-standalone). The old [sub2api fork](https://github.com/agent-teams-ai/sub2api) is archived and retained for history and review evidence. [Source, image defaults and deployment verification](docs/standalone-repository-migration.md#current-source-and-deployment-boundaries) explains the distinction from upstream Wei-Shaw/sub2api.
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />
@@ -242,7 +245,9 @@ Nginx drops headers containing underscores by default (e.g. `session_id`), which
 
 ## Deployment
 
-### Method 1: Script Installation (Recommended)
+> The upstream install/download examples below and the checked-in Compose image defaults select upstream artifacts. The dashboard updater also checks upstream releases. For the organization-owned engine, use the [source and artifact guidance](docs/standalone-repository-migration.md#current-source-and-deployment-boundaries) before installing or upgrading. Repository migration alone does not verify the deployed artifact.
+
+### Method 1: Script Installation (Recommended for upstream)
 
 One-click installation script that downloads pre-built binaries from GitHub Releases.
 
