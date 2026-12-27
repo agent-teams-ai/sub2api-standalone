@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> 当組織では [agent-teams-ai/sub2api-standalone](https://github.com/agent-teams-ai/sub2api-standalone) を使用しています。インストールや更新の前に、[Standalone の導入手順](docs/standalone-installation.md)でソースのコミットと配布物を確認してください。以下の Wei-Shaw または weishaw/sub2api を参照する例は上流版専用です。当組織の環境の更新には使用しないでください。
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />

@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> 本组织使用 [agent-teams-ai/sub2api-standalone](https://github.com/agent-teams-ai/sub2api-standalone)。安装或更新前，请查阅 [Standalone 安装指南](docs/standalone-installation.md)，核对源代码提交和构建产物。下文中指向 Wei-Shaw 或 weishaw/sub2api 的示例仅适用于上游版本，不能用于更新本组织的部署。
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Sub2API Logo" width="128" />
