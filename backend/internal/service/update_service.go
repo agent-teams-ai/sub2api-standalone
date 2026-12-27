@@ -28,6 +28,7 @@ import (
 var (
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
 	ErrUpdateInstallationLocked  = infraerrors.Conflict("UPDATE_INSTALLATION_LOCKED", "installation update or recovery is in progress; reconcile its retained update lock before retrying")
+	ErrUpdateSourceRequired      = infraerrors.Conflict("UPDATE_SOURCE_REQUIRED", "select the current installation distribution before updating or rolling back")
 	ErrUpdateSourceChanged       = infraerrors.Conflict("UPDATE_SOURCE_CHANGED", "installed distribution changed; preserve it and restart before another dashboard update")
 	ErrUpdateManagedExternally   = infraerrors.Conflict("UPDATE_MANAGED_EXTERNALLY", "update this installation through its container or source deployment owner")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
@@ -70,11 +71,13 @@ type UpdateService struct {
 	buildType      string // "source" for manual builds, "release" for CI builds
 	repository     string
 	updateMode     string
+	explicitSource bool
 }
 
 // NewUpdateService creates a new UpdateService
 func NewUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, version, buildType string) *UpdateService {
 	distribution := os.Getenv("SUB2API_DISTRIBUTION")
+	explicitSource := distribution == "standalone" || distribution == "upstream"
 	if executable, err := os.Executable(); err == nil {
 		if recorded := recordedDistribution(executable); recorded != "" {
 			if distribution == "" {
@@ -102,6 +105,7 @@ func NewUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, versi
 	return &UpdateService{
 		repository:     repository,
 		updateMode:     mode,
+		explicitSource: explicitSource,
 		cache:          cache,
 		githubClient:   githubClient,
 		currentVersion: version,
@@ -401,7 +405,12 @@ func (s *UpdateService) installReleaseAssets(ctx context.Context, version string
 
 func (s *UpdateService) validateInstallationDistribution(executable string) error {
 	recorded := recordedDistribution(executable)
-	if recorded == "" || recorded == "standalone" && s.repository == githubRepo || recorded == "upstream" && s.repository == upstreamRepo {
+	if recorded == "" && !s.explicitSource {
+		return ErrUpdateSourceRequired
+	}
+	if (recorded == "" && s.repository != "") ||
+		(recorded == "standalone" && s.repository == githubRepo) ||
+		(recorded == "upstream" && s.repository == upstreamRepo) {
 		return nil
 	}
 	return ErrUpdateSourceChanged
@@ -621,7 +630,7 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		Cached:    false,
 		BuildType: s.buildType,
 	}
-	if info.HasUpdate {
+	if info.HasUpdate && s.updateMode == "binary" {
 		if _, _, err := s.releaseAssets(latestVersion, assets); err != nil {
 			info.HasUpdate = false
 			info.Warning = err.Error()

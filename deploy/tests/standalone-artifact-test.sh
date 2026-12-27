@@ -3,7 +3,15 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+first_pid=""
+cleanup() {
+    if [ -n "$first_pid" ]; then
+        touch "$WORK/install/release-update"
+        wait "$first_pid" || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 export FIXTURE_DIR="$WORK/fixtures" CURL_LOG="$WORK/curl.log"
 mkdir -p "$FIXTURE_DIR" "$WORK/bin" "$WORK/install"
 REVISION=1111111111111111111111111111111111111111
@@ -301,6 +309,7 @@ if FAIL_POINT=none bash "$WORK/transaction-check.sh" "$ROOT/deploy/install.sh" "
 grep -q 'Installation is locked' "$WORK/concurrent-second"
 touch "$WORK/install/release-update"
 wait "$first_pid"
+first_pid=""
 [ ! -e "$WORK/install/.sub2api-update.lock" ]
 # Interrupted mutation keeps the original active state and refuses a blind retry.
 reset_install

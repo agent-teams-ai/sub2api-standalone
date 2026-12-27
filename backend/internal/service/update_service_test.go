@@ -71,6 +71,7 @@ func (s *updateServiceGitHubClientStub) FetchChecksumFile(context.Context, strin
 func newBinaryUpdateTestService(cache UpdateCache, client GitHubReleaseClient, version, buildType string) *UpdateService {
 	svc := NewUpdateService(cache, client, version, buildType)
 	svc.updateMode = "binary"
+	svc.explicitSource = true
 	return svc
 }
 
@@ -433,11 +434,8 @@ func TestUpdateServiceUnavailableCacheNeverOffersUpdate(t *testing.T) {
 
 func TestUpdateServiceContainerCachesAvailabilityWithoutFailureWarning(t *testing.T) {
 	t.Setenv("SUB2API_MANAGED_CONTAINER", "true")
-	assets := updateTestAssets("0.1.2", []byte("fixture"))
+	// A container-only release has no installable binary assets.
 	release := &GitHubRelease{TagName: "v0.1.2", HTMLURL: "https://github.com/agent-teams-ai/sub2api-standalone/releases/tag/v0.1.2"}
-	for _, asset := range assets {
-		release.Assets = append(release.Assets, GitHubAsset{Name: asset.Name, BrowserDownloadURL: asset.DownloadURL, Size: asset.Size})
-	}
 	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{release: release}, "0.1.1", "release")
 	for _, force := range []bool{true, false} {
 		info, err := svc.CheckUpdate(context.Background(), force)
@@ -510,4 +508,18 @@ func TestUpdateServiceInstallRefusesChangedDistributionAfterLock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "upstream\n", string(selected))
 	require.NoDirExists(t, filepath.Join(filepath.Dir(target), ".sub2api-update.lock"))
+}
+
+func TestUpdateServiceUnrecordedInstallationRequiresExplicitSource(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "sub2api")
+	require.NoError(t, os.WriteFile(target, []byte("previous-installation"), 0755))
+	t.Setenv("SUB2API_DISTRIBUTION", "")
+	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.1", "release")
+	err := svc.installReleaseAssets(context.Background(), "0.1.2", updateTestAssets("0.1.2", []byte("fixture")), target)
+	require.ErrorIs(t, err, ErrUpdateSourceRequired)
+	require.NoDirExists(t, filepath.Join(filepath.Dir(target), ".sub2api-update.lock"))
+
+	t.Setenv("SUB2API_DISTRIBUTION", "standalone")
+	svc = NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.1", "release")
+	require.NoError(t, svc.validateInstallationDistribution(target))
 }
