@@ -1,13 +1,19 @@
 # Standalone installation and updates
 
-The organization source is `agent-teams-ai/sub2api-standalone`; its canonical image name is `ghcr.io/agent-teams-ai/sub2api`. These are distinct from upstream `Wei-Shaw/sub2api` and `weishaw/sub2api`. A successful source check does not prove that an artifact has been published or installed. No verified release version or digest is asserted here. If no qualified artifact is available, keep the current installation and use the exact-source build below for a new TEST deployment.
+The organization source is [agent-teams-ai/sub2api-standalone](https://github.com/agent-teams-ai/sub2api-standalone). Its canonical registry package is `ghcr.io/agent-teams-ai/sub2api`.
 
-## Build before the first publication
+## Verified release
 
-This known source commit is available for a reproducible source build. It predates the delivery-source changes; it is a build example, not evidence that Gateway has accepted a newer engine. After qualification, select and record the full accepted source SHA rather than a moving branch.
+[Standalone 0.2.24](https://github.com/agent-teams-ai/sub2api-standalone/releases/tag/v0.2.24) contains archives for Linux amd64 and arm64, macOS amd64 and arm64, and Windows amd64. All five archives use source commit `39bcf8abfca4e98227639cc6d7f57725533d3c5f`. [Account Gateway #141](https://github.com/agent-teams-ai/account-gateway/pull/141) uses that same commit.
+
+The multi-architecture container image is pending. The [release workflow](https://github.com/agent-teams-ai/sub2api-standalone/actions/runs/52063473171) staged amd64 in the private GHCR package. GHCR returned HTTP 403 during the arm64 push, so the version index is absent. Keep the current verified image for an existing container installation. For a fresh test, use the release archive or the source build below.
+
+## Build from the release source
+
+Use the exact release source for a reproducible TEST build.
 
 ```bash
-SOURCE_REVISION=6d90ce17a13354762839fefa5335602727bc65e4
+SOURCE_REVISION=39bcf8abfca4e98227639cc6d7f57725533d3c5f
 git clone https://github.com/agent-teams-ai/sub2api-standalone.git
 cd sub2api-standalone
 git checkout --detach "$SOURCE_REVISION"
@@ -33,10 +39,11 @@ Retain the previous verified digest and a compatible database/data backup. Organ
 
 Obtain the exact Standalone release version, its accepted full source SHA, the platform archive and `checksums.txt` from the same Standalone release. No release, missing platform, missing/duplicate checksum or mismatch means no available supported build; do not use an upstream file instead.
 
-From the exact source checkout, run Bash 4+ with `SUB2API_SOURCE_REVISION` exported and an explicit version:
+On a Linux systemd host, use Bash 4+ from the exact source checkout.
 
 ```bash
-# Set SELECTED_VERSION and SUB2API_SOURCE_REVISION from qualified release evidence.
+SELECTED_VERSION=0.2.24
+SUB2API_SOURCE_REVISION=39bcf8abfca4e98227639cc6d7f57725533d3c5f
 sudo env SUB2API_DISTRIBUTION=standalone SUB2API_SOURCE_REVISION="$SUB2API_SOURCE_REVISION" \
   bash deploy/install.sh install -v "$SELECTED_VERSION"
 ```

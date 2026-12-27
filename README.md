@@ -245,7 +245,7 @@ Nginx drops headers containing underscores by default (e.g. `session_id`), which
 
 ## Deployment
 
-For the organization-owned engine, follow [Standalone installation and updates](docs/standalone-installation.md). No verified release or image digest is asserted here: before the first qualified publication, build from the exact source SHA in that guide. Fresh Compose and Apple container deployments require an explicitly selected image. The organization installer requires a selected version and source commit and verifies the archive checksum before replacement. Container updates belong to the container owner.
+For the organization-owned engine, follow [Standalone installation and updates](docs/standalone-installation.md). It records the verified [0.2.24 archives](https://github.com/agent-teams-ai/sub2api-standalone/releases/tag/v0.2.24), the source revision shared with Account Gateway, and the pending multi-architecture image. The organization installer checks the selected version, source commit and archive checksum before replacing a binary. Container updates belong to the container owner.
 
 The upstream examples below are a separate upstream path, retained for provenance and operators who explicitly choose Wei-Shaw artifacts. They do not install the organization's customized engine. Preserve an existing deployment's source and settings; do not run new preparation over it.
 
