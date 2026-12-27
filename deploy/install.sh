@@ -2,7 +2,7 @@
 #
 # Sub2API Installation Script
 # Sub2API 安装脚本
-# Usage: curl -sSL https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/install.sh | bash
+# Usage: SUB2API_SOURCE_REVISION=<full SHA> bash install.sh install -v <version>
 #
 
 set -e
@@ -31,7 +31,7 @@ CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 # Configuration
-GITHUB_REPO="Wei-Shaw/sub2api"
+GITHUB_REPO="agent-teams-ai/sub2api-standalone"
 INSTALL_DIR="/opt/sub2api"
 SERVICE_NAME="sub2api"
 SERVICE_USER="sub2api"
@@ -528,8 +528,33 @@ github_api_curl() {
     fi
 }
 
+# Preserve a recorded source; never infer a new source for an existing binary.
+select_distribution() {
+    local selected="${SUB2API_DISTRIBUTION:-}"
+    local recorded=""
+    if [ -f "$INSTALL_DIR/.distribution" ]; then
+        recorded=$(cat "$INSTALL_DIR/.distribution")
+        [ -n "$selected" ] || selected="$recorded"
+        [ "$selected" = "$recorded" ] || { print_error "Source change refused; preserve the existing $recorded installation."; return 1; }
+    elif [ -f "$INSTALL_DIR/sub2api" ] && [ -z "$selected" ]; then
+        print_error "Existing installation has no source record. Select its current SUB2API_DISTRIBUTION explicitly (standalone or upstream)."
+        return 1
+    fi
+    DISTRIBUTION="${selected:-standalone}"
+    case "$DISTRIBUTION" in
+        standalone) GITHUB_REPO=agent-teams-ai/sub2api-standalone ;;
+        upstream) GITHUB_REPO=Wei-Shaw/sub2api ;;
+        *) print_error "SUB2API_DISTRIBUTION must be standalone or upstream."; return 1 ;;
+    esac
+}
+
 # Get latest release version
 get_latest_version() {
+    select_distribution || return 1
+    if [ "$DISTRIBUTION" = standalone ]; then
+        print_error "No implicit Standalone artifact is available. Select a verified release with -v and SUB2API_SOURCE_REVISION, or build from the documented exact source SHA. Existing installation is unchanged."
+        return 1
+    fi
     print_info "$(msg 'fetching_version')"
     LATEST_VERSION=$(github_api_curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')
 
@@ -544,6 +569,7 @@ get_latest_version() {
 
 # List available versions
 list_versions() {
+    select_distribution || return 1
     print_info "$(msg 'fetching_versions')"
 
     local versions
@@ -567,6 +593,7 @@ list_versions() {
 
 # Validate if a version exists
 validate_version() {
+    select_distribution >&2 || return 1
     local version="$1"
 
     # Check for empty version
@@ -580,6 +607,7 @@ validate_version() {
         version="v$version"
     fi
 
+    [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { print_error "Invalid release version." >&2; return 1; }
     print_info "$(msg 'validating_version') $version" >&2
 
     # Check if the release exists
@@ -603,69 +631,134 @@ validate_version() {
     echo "$version"
 }
 
-# Get current installed version
+# Read the server's version record, with its normal Go log timestamp on stderr.
+# Anchor the product record so unrelated dates/diagnostics cannot become versions.
 get_current_version() {
-    if [ -f "$INSTALL_DIR/sub2api" ]; then
-        # Use grep -E for better compatibility (works on macOS and Linux)
-        "$INSTALL_DIR/sub2api" --version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "unknown"
-    else
+    if [ ! -f "$INSTALL_DIR/sub2api" ]; then
         echo "not_installed"
+        return
     fi
+    local reported version
+    if ! reported=$("$INSTALL_DIR/sub2api" --version 2>&1); then
+        echo "unknown"
+        return
+    fi
+    version=$(printf '%s\n' "$reported" | sed -nE 's/^([0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?Sub2API (v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?) \(commit: [^)]*\)$/\2/p' | head -1)
+    echo "${version:-unknown}"
 }
 
-# Download and extract
-download_and_extract() {
+# Download and verify everything before stopping a service or changing local data.
+prepare_download() {
+    select_distribution || return 1
+    [[ "${LATEST_VERSION:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { print_error "Invalid release version."; return 1; }
+    if [ "$DISTRIBUTION" = standalone ] && ! [[ "${SUB2API_SOURCE_REVISION:-}" =~ ^[a-f0-9]{40}$ ]]; then
+        print_error "Set SUB2API_SOURCE_REVISION to the selected Standalone commit. Existing installation is unchanged."
+        return 1
+    fi
     local version_num=${LATEST_VERSION#v}
     local archive_name="sub2api_${version_num}_${OS}_${ARCH}.tar.gz"
     local download_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_VERSION}/${archive_name}"
     local checksum_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_VERSION}/checksums.txt"
-
-    print_info "$(msg 'downloading') ${archive_name}..."
-
-    # Create temp directory
-    TEMP_DIR=$(mktemp -d)
-    trap "rm -rf $TEMP_DIR" EXIT
-
-    # Download archive
-    if ! curl -sL "$download_url" -o "$TEMP_DIR/$archive_name"; then
-        print_error "$(msg 'download_failed')"
-        exit 1
+    TEMP_DIR=$(mktemp -d) || return 1
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+    # Asset requests remain anonymous and ignore ambient curl configuration.
+    if ! UPDATE_GITHUB_TOKEN= GITHUB_TOKEN= GH_TOKEN= curl -q --fail --silent --show-error --location "$download_url" -o "$TEMP_DIR/$archive_name"; then
+        print_error "No supported archive available from $GITHUB_REPO at $LATEST_VERSION. Existing installation is unchanged."
+        return 1
     fi
+    if ! UPDATE_GITHUB_TOKEN= GITHUB_TOKEN= GH_TOKEN= curl -q --fail --silent --show-error --location "$checksum_url" -o "$TEMP_DIR/checksums.txt"; then
+        print_error "$(msg 'checksum_not_found'); existing installation is unchanged."
+        return 1
+    fi
+    local expected_checksum actual_checksum
+    expected_checksum=$(awk -v name="$archive_name" 'NF == 2 && ($2 == name || $2 == "*" name) { print $1 }' "$TEMP_DIR/checksums.txt")
+    [[ "$expected_checksum" =~ ^[a-fA-F0-9]{64}$ ]] || { print_error "Missing, duplicate or invalid archive checksum."; return 1; }
+    actual_checksum=$(sha256sum "$TEMP_DIR/$archive_name" | awk '{print $1}')
+    [ "${expected_checksum,,}" = "$actual_checksum" ] || { print_error "$(msg 'checksum_failed'); existing installation is unchanged."; return 1; }
+    # Extract only a single regular binary, never archive-controlled deploy paths.
+    [ "$(tar -tzf "$TEMP_DIR/$archive_name" | grep -Fxc sub2api)" -eq 1 ] || { print_error "Archive has no unique sub2api binary."; return 1; }
+    [[ "$(tar -tvzf "$TEMP_DIR/$archive_name" sub2api)" == -* ]] || { print_error "Archive binary is not a regular file."; return 1; }
+    tar -xzf "$TEMP_DIR/$archive_name" -C "$TEMP_DIR" sub2api || return 1
+    [ -f "$TEMP_DIR/sub2api" ] && [ ! -L "$TEMP_DIR/sub2api" ] && [ -s "$TEMP_DIR/sub2api" ] || { print_error "Invalid archive binary."; return 1; }
+    chmod +x "$TEMP_DIR/sub2api"
+    local reported
+    reported=$("$TEMP_DIR/sub2api" --version 2>&1) || { print_error "Archive binary cannot report its version."; return 1; }
+    [[ "$reported" == *"Sub2API ${version_num} (commit:"* || "$reported" == *"Sub2API ${LATEST_VERSION} (commit:"* ]] || { print_error "Archive binary version does not match selected release."; return 1; }
+    if [ "$DISTRIBUTION" = standalone ]; then
+        [[ "$reported" == *"(commit: ${SUB2API_SOURCE_REVISION},"* ]] || { print_error "Archive binary source commit does not match selected Standalone revision."; return 1; }
+    fi
+}
 
-    # Download and verify checksum
-    print_info "$(msg 'verifying_checksum')"
-    if curl -sL "$checksum_url" -o "$TEMP_DIR/checksums.txt" 2>/dev/null; then
-        local expected_checksum=$(grep "$archive_name" "$TEMP_DIR/checksums.txt" | awk '{print $1}')
-        local actual_checksum=$(sha256sum "$TEMP_DIR/$archive_name" | awk '{print $1}')
+assert_update_unlocked() {
+    local lock="$INSTALL_DIR/.sub2api-update.lock"
+    if [ -e "$lock" ] || [ -L "$lock" ]; then
+        print_error "Installation is locked; inspect retained owner/pending evidence before retrying: $lock"
+        return 1
+    fi
+}
 
-        if [ "$expected_checksum" != "$actual_checksum" ]; then
-            print_error "$(msg 'checksum_failed')"
-            print_error "Expected: $expected_checksum"
-            print_error "Actual: $actual_checksum"
-            exit 1
-        fi
-        print_success "$(msg 'checksum_verified')"
+install_prepared_binary() {
+    local downloaded_distribution="$DISTRIBUTION"
+    local lock="$INSTALL_DIR/.sub2api-update.lock" transaction had_record=false recovered=true
+    mkdir -p "$INSTALL_DIR" || return 1
+    if ! mkdir -m 700 "$lock"; then
+        print_error "Installation is locked; inspect retained owner/pending evidence: $lock"
+        return 1
+    fi
+    transaction=$(mktemp -d "$INSTALL_DIR/.update.XXXXXX") || { rmdir "$lock"; return 1; }
+    printf '%s\n' "$transaction" > "$lock/owner" || return 1
+    if [ -e "$INSTALL_DIR/sub2api" ] || ! select_distribution; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Existing installation must use the guarded upgrade path."
+        return 1
+    fi
+    if [ "$DISTRIBUTION" != "$downloaded_distribution" ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Release source changed after download; selected artifact was not installed."
+        return 1
+    fi
+    if [ -f "$INSTALL_DIR/.distribution" ]; then had_record=true; fi
+    if ! {
+        cp "$TEMP_DIR/sub2api" "$transaction/binary.new" &&
+        chmod +x "$transaction/binary.new" &&
+        { [ "$had_record" = false ] || cp -p "$INSTALL_DIR/.distribution" "$transaction/previous.distribution"; } &&
+        printf '%s\n' "$DISTRIBUTION" > "$transaction/distribution.new"
+    }; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rm -rf "$transaction"
+        return 1
+    fi
+    printf 'transaction=%s\nwas_active=false\nhad_record=%s\nnew_install=true\n' \
+        "$transaction" "$had_record" > "$lock/pending" || return 1
+    if mv "$transaction/binary.new" "$INSTALL_DIR/sub2api" &&
+        mv "$transaction/distribution.new" "$INSTALL_DIR/.distribution"; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        # Preserve a pre-existing source record as evidence; otherwise empty.
+        [ "$had_record" = true ] || rmdir "$transaction"
+        print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
+        return 0
+    fi
+    rm -f "$INSTALL_DIR/sub2api" || recovered=false
+    if [ "$had_record" = true ]; then
+        mv "$transaction/previous.distribution" "$INSTALL_DIR/.distribution" || recovered=false
     else
-        print_warning "$(msg 'checksum_not_found')"
+        rm -f "$INSTALL_DIR/.distribution" || recovered=false
     fi
-
-    # Extract
-    print_info "$(msg 'extracting')"
-    tar -xzf "$TEMP_DIR/$archive_name" -C "$TEMP_DIR"
-
-    # Create install directory
-    mkdir -p "$INSTALL_DIR"
-
-    # Copy binary
-    cp "$TEMP_DIR/sub2api" "$INSTALL_DIR/sub2api"
-    chmod +x "$INSTALL_DIR/sub2api"
-
-    # Copy deploy files if they exist in the archive
-    if [ -d "$TEMP_DIR/deploy" ]; then
-        cp -r "$TEMP_DIR/deploy/"* "$INSTALL_DIR/" 2>/dev/null || true
+    if [ "$recovered" = true ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rm -rf "$transaction"
+    else
+        print_error "Installation recovery incomplete; retain $lock and $transaction for operator repair."
     fi
+    return 1
+}
 
-    print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
+download_and_extract() {
+    assert_update_unlocked || return 1
+    prepare_download || return 1
+    install_prepared_binary
 }
 
 # Create system user
@@ -718,7 +811,7 @@ install_service() {
     cat > /etc/systemd/system/sub2api.service << EOF
 [Unit]
 Description=Sub2API - AI API Gateway Platform
-Documentation=https://github.com/Wei-Shaw/sub2api
+Documentation=https://github.com/${GITHUB_REPO}
 After=network.target postgresql.service redis.service
 Wants=postgresql.service redis.service
 
@@ -743,6 +836,7 @@ ReadWritePaths=/opt/sub2api
 
 # Environment - Server configuration
 Environment=GIN_MODE=release
+Environment=SUB2API_DISTRIBUTION=${DISTRIBUTION}
 Environment=SERVER_HOST=${SERVER_HOST}
 Environment=SERVER_PORT=${SERVER_PORT}
 
@@ -851,8 +945,130 @@ print_completion() {
     echo "=============================================="
 }
 
+# Type=simple may acknowledge start before an immediate process failure.
+# Confirm the native service state across a bounded startup window; this does
+# not claim HTTP readiness for an existing deployment with an unknown port.
+confirm_service_running() {
+    local attempt
+    for attempt in 1 2 3; do
+        systemctl is-active --quiet sub2api || return 1
+        [ "$attempt" -eq 3 ] || sleep 1
+    done
+}
+
+# The host CLI and dashboard share this directory lock. Never reclaim a held
+# lock by PID or age: retained owner/pending records require operator recovery.
+release_installation_lock() {
+    local lock=$1 owner=$2
+    [ "$(cat "$lock/owner" 2>/dev/null)" = "$owner" ] || return 1
+    { [ ! -e "$lock/pending" ] || rm "$lock/pending"; } &&
+        rm "$lock/owner" && rmdir "$lock"
+}
+
+# Replace only after every fallible preparation has completed beside the active
+# binary. Keep the old bytes, source record and service state as one recovery unit.
+replace_installed_binary() {
+    local downloaded_distribution="$DISTRIBUTION"
+    local transaction was_active=false had_record=false had_api_backup=false recovered=true
+    local lock="$INSTALL_DIR/.sub2api-update.lock"
+    if ! mkdir -m 700 "$lock"; then
+        print_error "Installation is locked; inspect retained owner/pending evidence before retrying: $lock"
+        return 1
+    fi
+    transaction=$(mktemp -d "$INSTALL_DIR/.update.XXXXXX") || { rmdir "$lock"; return 1; }
+    if ! printf '%s\n' "$transaction" > "$lock/owner"; then
+        print_error "Cannot record installation ownership; inspect retained lock: $lock"
+        return 1
+    fi
+    # Source may have changed while this caller was downloading its artifact.
+    if ! select_distribution; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        return 1
+    fi
+    if [ "$DISTRIBUTION" != "$downloaded_distribution" ]; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rmdir "$transaction"
+        print_error "Release source changed after download; selected artifact was not installed."
+        return 1
+    fi
+    if [ -f "$INSTALL_DIR/.distribution" ]; then had_record=true; fi
+    if [ -e "$INSTALL_DIR/sub2api.backup" ]; then had_api_backup=true; fi
+    if ! {
+        cp "$TEMP_DIR/sub2api" "$transaction/binary.new" &&
+        chmod +x "$transaction/binary.new" &&
+        chown "$SERVICE_USER:$SERVICE_USER" "$transaction/binary.new" &&
+        cp -p "$INSTALL_DIR/sub2api" "$transaction/previous" &&
+        { [ "$had_record" = false ] || cp -p "$INSTALL_DIR/.distribution" "$transaction/previous.distribution"; } &&
+        printf '%s\n' "$DISTRIBUTION" > "$transaction/distribution.new" &&
+        chmod 644 "$transaction/distribution.new"
+    }; then
+        release_installation_lock "$lock" "$transaction" || return 1
+        rm -rf "$transaction"
+        print_error "Update preparation failed; previous binary, source record and service are unchanged."
+        return 1
+    fi
+    if systemctl is-active --quiet sub2api; then
+        was_active=true
+    else
+        local service_status=$?
+        if [ "$service_status" -ne 3 ]; then
+            release_installation_lock "$lock" "$transaction" || return 1
+            rm -rf "$transaction"
+            print_error "Cannot determine previous service state; installation is unchanged."
+            return 1
+        fi
+    fi
+    if ! printf 'transaction=%s\nwas_active=%s\nhad_record=%s\nhad_api_backup=%s\n' \
+        "$transaction" "$was_active" "$had_record" "$had_api_backup" > "$lock/pending"; then
+        print_error "Cannot persist update intent; installation unchanged, inspect retained lock: $lock"
+        return 1
+    fi
+    if { [ "$was_active" = false ] || systemctl stop sub2api; } &&
+        { [ "$had_api_backup" = false ] || mv "$INSTALL_DIR/sub2api.backup" "$transaction/previous-api-backup"; } &&
+        mv -f "$transaction/binary.new" "$INSTALL_DIR/sub2api" &&
+        mv -f "$transaction/distribution.new" "$INSTALL_DIR/.distribution" &&
+        { [ "$was_active" = false ] || { systemctl start sub2api && confirm_service_running; }; }; then
+        # Retain every predecessor, but expose no stale adjacent API rollback.
+        if ! release_installation_lock "$lock" "$transaction"; then
+            print_error "Update applied; lock cleanup incomplete, inspect $lock before another mutation."
+            return 1
+        fi
+        print_info "Backup retained: $transaction/previous"
+        print_success "$(msg 'binary_installed') $INSTALL_DIR/sub2api"
+        return 0
+    fi
+
+    # Each recovery operation is guarded: errexit must not skip later recovery.
+    if [ "$was_active" = true ]; then systemctl stop sub2api || recovered=false; fi
+    mv -f "$transaction/previous" "$INSTALL_DIR/sub2api" || recovered=false
+    if [ "$had_record" = true ]; then
+        mv -f "$transaction/previous.distribution" "$INSTALL_DIR/.distribution" || recovered=false
+    else
+        rm -f "$INSTALL_DIR/.distribution" || recovered=false
+    fi
+    if [ "$had_api_backup" = true ] && [ -e "$transaction/previous-api-backup" ]; then
+        mv "$transaction/previous-api-backup" "$INSTALL_DIR/sub2api.backup" || recovered=false
+    fi
+    if [ "$was_active" = true ] && [ "$recovered" = true ]; then
+        { systemctl start sub2api && confirm_service_running; } || recovered=false
+    fi
+    if [ "$recovered" = true ]; then
+        if release_installation_lock "$lock" "$transaction"; then
+            rm -rf "$transaction"
+            print_error "Update failed; restored previous binary, source record and service state."
+        else
+            print_error "Update restored; lock cleanup incomplete, inspect $lock before another mutation."
+        fi
+    else
+        print_error "Update failed and recovery is incomplete; retain $lock and recovery files at $transaction for operator repair."
+    fi
+    return 1
+}
+
 # Upgrade function
 upgrade() {
+    assert_update_unlocked || return 1
     # Check if Sub2API is installed
     if [ ! -f "$INSTALL_DIR/sub2api" ]; then
         print_error "$(msg 'not_installed')"
@@ -863,29 +1079,13 @@ upgrade() {
     print_info "$(msg 'upgrading')"
 
     # Get current version
-    CURRENT_VERSION=$("$INSTALL_DIR/sub2api" --version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' || echo "unknown")
+    CURRENT_VERSION=$(get_current_version)
     print_info "$(msg 'current_version'): $CURRENT_VERSION"
 
-    # Stop service
-    if systemctl is-active --quiet sub2api; then
-        print_info "$(msg 'stopping_service')"
-        systemctl stop sub2api
-    fi
-
-    # Backup current binary
-    cp "$INSTALL_DIR/sub2api" "$INSTALL_DIR/sub2api.backup"
-    print_info "$(msg 'backup_created'): $INSTALL_DIR/sub2api.backup"
-
-    # Download and install new version
     get_latest_version
-    download_and_extract
+    prepare_download
 
-    # Set permissions
-    chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/sub2api"
-
-    # Start service
-    print_info "$(msg 'starting_service')"
-    systemctl start sub2api
+    replace_installed_binary || return 1
 
     print_success "$(msg 'upgrade_complete')"
 }
@@ -893,6 +1093,7 @@ upgrade() {
 # Install specific version (for upgrade or rollback)
 # Requires: Sub2API must already be installed
 install_version() {
+    assert_update_unlocked || return 1
     local target_version="$1"
 
     # Check if Sub2API is installed
@@ -918,41 +1119,10 @@ install_version() {
         exit 0
     fi
 
-    # Stop service if running
-    if systemctl is-active --quiet sub2api; then
-        print_info "$(msg 'stopping_service')"
-        systemctl stop sub2api
-    fi
-
-    # Backup current binary (for potential recovery)
-    if [ -f "$INSTALL_DIR/sub2api" ]; then
-        local backup_name
-        if [ "$current_version" != "unknown" ] && [ "$current_version" != "not_installed" ]; then
-            backup_name="sub2api.backup.${current_version}"
-        else
-            backup_name="sub2api.backup.$(date +%Y%m%d%H%M%S)"
-        fi
-        cp "$INSTALL_DIR/sub2api" "$INSTALL_DIR/$backup_name"
-        print_info "$(msg 'backup_created'): $INSTALL_DIR/$backup_name"
-    fi
-
-    # Set LATEST_VERSION to the target version for download_and_extract
     LATEST_VERSION="$target_version"
+    prepare_download
 
-    # Download and install
-    download_and_extract
-
-    # Set permissions
-    chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/sub2api"
-
-    # Start service
-    print_info "$(msg 'starting_service')"
-    if systemctl start sub2api; then
-        print_success "$(msg 'service_started')"
-    else
-        print_error "$(msg 'service_start_failed')"
-        print_info "sudo journalctl -u sub2api -n 50"
-    fi
+    replace_installed_binary || return 1
 
     # Print completion message
     local new_version
@@ -1100,6 +1270,10 @@ main() {
             check_root
             detect_platform
             check_dependencies
+            if [ -f "$INSTALL_DIR/sub2api" ] && [ -z "$target_version" ]; then
+                upgrade
+                exit 0
+            fi
             if [ -n "$target_version" ]; then
                 # Install specific version (fresh install or rollback)
                 if [ -f "$INSTALL_DIR/sub2api" ]; then
@@ -1191,10 +1365,14 @@ main() {
             ;;
     esac
 
-    # Default: Fresh install with latest version
+    # Existing installations always use the guarded upgrade path.
     check_root
     detect_platform
     check_dependencies
+    if [ -f "$INSTALL_DIR/sub2api" ] && [ -z "$target_version" ]; then
+        upgrade
+        exit 0
+    fi
 
     if [ -n "$target_version" ]; then
         # Install specific version

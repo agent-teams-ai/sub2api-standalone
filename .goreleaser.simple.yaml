@@ -42,9 +42,9 @@ dockers:
     goos: linux
     goarch: amd64
     image_templates:
-      - "ghcr.io/{{ .Env.GITHUB_REPO_OWNER_LOWER }}/sub2api:{{ .Version }}-amd64"
-      - "ghcr.io/{{ .Env.GITHUB_REPO_OWNER_LOWER }}/sub2api:{{ .Version }}"
-      - "ghcr.io/{{ .Env.GITHUB_REPO_OWNER_LOWER }}/sub2api:latest"
+      - "{{ .Env.RELEASE_IMAGE }}:{{ .Version }}-amd64"
+      - "{{ .Env.RELEASE_IMAGE }}:{{ .Version }}"
+      - "{{ .Env.RELEASE_IMAGE }}:latest"
     dockerfile: Dockerfile.goreleaser
     use: buildx
     extra_files:
@@ -54,7 +54,7 @@ dockers:
       - "--platform=linux/amd64"
       - "--label=org.opencontainers.image.version={{ .Version }}"
       - "--label=org.opencontainers.image.revision={{ .Commit }}"
-      - "--label=org.opencontainers.image.source=https://github.com/{{ .Env.GITHUB_REPO_OWNER }}/{{ .Env.GITHUB_REPO_NAME }}"
+      - "--label=org.opencontainers.image.source=https://github.com/{{ .Env.RELEASE_REPOSITORY }}"
 
 # 跳过 manifests（单架构不需要）
 docker_manifests: []
@@ -81,9 +81,9 @@ release:
 
     **Docker (x86_64 only):**
     ```bash
-    docker pull ghcr.io/{{ .Env.GITHUB_REPO_OWNER_LOWER }}/sub2api:{{ .Version }}
+    docker pull {{ .Env.RELEASE_IMAGE }}:{{ .Version }}
     ```
 
     ## 📚 Documentation
 
-    - [GitHub Repository](https://github.com/{{ .Env.GITHUB_REPO_OWNER }}/{{ .Env.GITHUB_REPO_NAME }})
+    - [GitHub Repository](https://github.com/{{ .Env.RELEASE_REPOSITORY }})

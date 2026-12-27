@@ -14,7 +14,7 @@ FROM ${ALPINE_IMAGE}
 
 LABEL maintainer="Wei-Shaw <github.com/Wei-Shaw>"
 LABEL description="Sub2API - AI API Gateway Platform"
-LABEL org.opencontainers.image.source="https://github.com/Wei-Shaw/sub2api"
+LABEL org.opencontainers.image.source="https://github.com/agent-teams-ai/sub2api-standalone"
 
 # Install runtime dependencies
 RUN apk add --no-cache \
@@ -52,6 +52,8 @@ RUN mkdir -p /app/data && chown -R sub2api:sub2api /app
 # Copy entrypoint script (fixes volume permissions then drops to sub2api)
 COPY deploy/docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod +x /app/docker-entrypoint.sh
+
+ENV SUB2API_MANAGED_CONTAINER=true
 
 EXPOSE 8080
 

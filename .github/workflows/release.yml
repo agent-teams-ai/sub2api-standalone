@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (or a branch/ref for dry run)'
+        description: 'Release tag, or the exact dispatched commit for a dry run'
         required: true
         type: string
       simple_release:
@@ -17,6 +17,21 @@ on:
         default: false
       dry_run:
         description: 'Build and verify all selected artifacts without publishing'
+        required: false
+        type: boolean
+        default: false
+      immutable_only:
+        description: 'GHCR version tags only; no moving channels or other release effects'
+        required: false
+        type: boolean
+        default: true
+      notify:
+        description: 'Send the external release notification (opt in)'
+        required: false
+        type: boolean
+        default: false
+      sync_version_file:
+        description: 'Commit the released VERSION to the default branch (opt in)'
         required: false
         type: boolean
         default: false
@@ -31,31 +46,36 @@ permissions:
 env:
   SIMPLE_RELEASE: ${{ inputs.simple_release == true || vars.SIMPLE_RELEASE == 'true' }}
   DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+  IMMUTABLE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.immutable_only != false }}
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.plan.outputs.sha }}
+      owner: ${{ steps.plan.outputs.owner }}
       owner_lower: ${{ steps.plan.outputs.owner_lower }}
+      name: ${{ steps.plan.outputs.name }}
+      repository: ${{ steps.plan.outputs.repository }}
+      image: ${{ steps.plan.outputs.image }}
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       date: ${{ steps.plan.outputs.date }}
       matrix: ${{ steps.plan.outputs.matrix }}
       simple: ${{ steps.plan.outputs.simple }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
+      immutable_only: ${{ steps.plan.outputs.immutable_only }}
     steps:
       - name: Checkout workflow tooling
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
-      - name: Preserve tooling for releases of older tags
-        run: cp -R .github/release-tools "$RUNNER_TEMP/release-tools"
-      - name: Checkout selected application source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
+      - name: Capture release tooling
+        run: |
+          cp -R .github/release-tools "$RUNNER_TEMP/release-tools"
+          cp .goreleaser.yaml "$RUNNER_TEMP/release-tools/goreleaser.yaml"
+          cp .goreleaser.simple.yaml "$RUNNER_TEMP/release-tools/goreleaser.simple.yaml"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -64,10 +84,15 @@ jobs:
         id: plan
         env:
           REQUESTED_REF: ${{ inputs.tag || github.ref_name }}
+          NOTIFY: ${{ inputs.notify == true }}
+          SYNC_VERSION_FILE: ${{ inputs.sync_version_file == true }}
         run: |
           args=(--ref "$REQUESTED_REF")
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          if [[ "$IMMUTABLE_ONLY" == false ]]; then args+=(--no-immutable-only); fi
+          if [[ "$NOTIFY" == true ]]; then args+=(--notify); fi
+          if [[ "$SYNC_VERSION_FILE" == true ]]; then args+=(--sync-version-file); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -86,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
         with:
           version: 9
@@ -108,17 +133,22 @@ jobs:
   build-binaries:
     needs: [prepare, build-frontend]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_DATE: ${{ needs.prepare.outputs.date }}
+      RELEASE_IMAGE: ${{ needs.prepare.outputs.image }}
+      RELEASE_REPOSITORY: ${{ needs.prepare.outputs.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-tooling
@@ -143,17 +173,6 @@ jobs:
           [[ "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           actual="$(GOTOOLCHAIN=local go env GOVERSION)"
           test "$actual" = "go$expected"
-      - name: Restore target-specific Go cache
-        id: go-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ needs.prepare.outputs.sha }}
-          restore-keys: |
-            release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
-            release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -169,31 +188,28 @@ jobs:
           version: '~> v2'
           args: release --snapshot --clean --skip=validate,publish,docker,announce --config=${{ runner.temp }}/goreleaser.matrix.yaml
         env:
-          GITHUB_REPO_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO_OWNER: ${{ needs.prepare.outputs.owner }}
           GITHUB_REPO_OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
-          GITHUB_REPO_NAME: ${{ github.event.repository.name }}
+          GITHUB_REPO_NAME: ${{ needs.prepare.outputs.name }}
           DOCKERHUB_USERNAME: skip
           TAG_MESSAGE: ''
       - name: Verify and collect the target archive
         env:
           TARGET_OS: ${{ matrix.goos }}
           TARGET_ARCH: ${{ matrix.goarch }}
-          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          RELEASE_SHA: ${{ github.sha }}
         run: python "$RUNNER_TEMP/release-tools/release_matrix.py" collect --version "$RELEASE_VERSION" --sha "$RELEASE_SHA" --goos "$TARGET_OS" --goarch "$TARGET_ARCH" --output matrix-output
+      - name: Verify collected release binary version and source commit
+        if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: python "$RUNNER_TEMP/release-tools/release_matrix.py" verify-collected-binary --input matrix-output --sha "$RELEASE_SHA" --version "$RELEASE_VERSION" --container
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
           path: matrix-output/
           if-no-files-found: error
           retention-days: 1
-      - name: Save updated target cache
-        if: ${{ steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   release:
     needs: [prepare, build-binaries]
@@ -204,13 +220,16 @@ jobs:
     env:
       SIMPLE_RELEASE: ${{ needs.prepare.outputs.simple }}
       DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      IMMUTABLE_ONLY: ${{ needs.prepare.outputs.immutable_only }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+      RELEASE_SHA: ${{ github.sha }}
+      RELEASE_IMAGE: ${{ needs.prepare.outputs.image }}
+      RELEASE_REPOSITORY: ${{ needs.prepare.outputs.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -239,7 +258,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Login to DockerHub
-        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' && env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.DRY_RUN != 'true' && env.IMMUTABLE_ONLY != 'true' && env.SIMPLE_RELEASE != 'true' && env.DOCKERHUB_USERNAME != '' }}
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -255,7 +274,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build images and publish manifests
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
+          DOCKERHUB_USERNAME: ${{ needs.prepare.outputs.immutable_only == 'true' && 'skip' || secrets.DOCKERHUB_USERNAME || 'skip' }}
         run: bash "$RUNNER_TEMP/release-tools/release-images.sh"
       - name: Get annotated tag notes
         id: tag_message
@@ -269,7 +288,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Prepare publication-only GoReleaser config
         run: |
-          args=(publish --output "$RUNNER_TEMP/goreleaser.publisher.yaml")
+          args=(publish --templates "$RUNNER_TEMP/release-tools" --output "$RUNNER_TEMP/goreleaser.publisher.yaml")
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" config "${args[@]}"
       - name: Publish existing archives and release notes
@@ -281,10 +300,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ needs.prepare.outputs.tag }}
           TAG_MESSAGE: ${{ steps.tag_message.outputs.message }}
-          GITHUB_REPO_OWNER: ${{ github.repository_owner }}
-          GITHUB_REPO_NAME: ${{ github.event.repository.name }}
+          GITHUB_REPO_OWNER: ${{ needs.prepare.outputs.owner }}
           GITHUB_REPO_OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
+          GITHUB_REPO_NAME: ${{ needs.prepare.outputs.name }}
+          DOCKERHUB_USERNAME: ${{ needs.prepare.outputs.immutable_only == 'true' && 'skip' || secrets.DOCKERHUB_USERNAME || 'skip' }}
       - name: Upload dry-run checksums and metadata
         if: ${{ env.DRY_RUN == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -299,7 +318,7 @@ jobs:
 
       # Update DockerHub description
       - name: Update DockerHub description
-        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' && env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.DRY_RUN != 'true' && env.IMMUTABLE_ONLY != 'true' && env.SIMPLE_RELEASE != 'true' && env.DOCKERHUB_USERNAME != '' }}
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -312,7 +331,7 @@ jobs:
 
       # Send Telegram notification
       - name: Send Telegram Notification
-        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' }}
+        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' && env.IMMUTABLE_ONLY != 'true' && inputs.notify == true }}
         env:
           TAG_MESSAGE: ${{ steps.tag_message.outputs.message }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -326,46 +345,7 @@ jobs:
             exit 0
           fi
 
-          TAG_NAME="$RELEASE_TAG"
-          VERSION=${TAG_NAME#v}
-          REPO="${{ github.repository }}"
-          GHCR_IMAGE="ghcr.io/${REPO,,}"  # ${,,} converts to lowercase
-
-          # 获取 tag message 内容并转义 Markdown 特殊字符
-          TAG_MESSAGE=$(echo "$TAG_MESSAGE" | sed 's/\([_*`\[]\)/\\\1/g')
-
-          # 限制消息长度（Telegram 消息限制 4096 字符，预留空间给头尾固定内容）
-          if [ ${#TAG_MESSAGE} -gt 3500 ]; then
-            TAG_MESSAGE="${TAG_MESSAGE:0:3500}..."
-          fi
-
-          # 构建消息内容
-          MESSAGE="🚀 *Sub2API 新版本发布！*"$'\n'$'\n'
-          MESSAGE+="📦 版本号: \`${VERSION}\`"$'\n'$'\n'
-
-          # 添加更新内容
-          if [ -n "$TAG_MESSAGE" ]; then
-            MESSAGE+="${TAG_MESSAGE}"$'\n'$'\n'
-          fi
-
-          MESSAGE+="🐳 *Docker 部署:*"$'\n'
-          MESSAGE+="\`\`\`bash"$'\n'
-          # 根据是否配置 DockerHub 动态生成
-          if [ -n "$DOCKERHUB_USERNAME" ]; then
-            DOCKER_IMAGE="${DOCKERHUB_USERNAME}/sub2api"
-            MESSAGE+="# Docker Hub"$'\n'
-            MESSAGE+="docker pull ${DOCKER_IMAGE}:${VERSION}"$'\n'
-            MESSAGE+="# GitHub Container Registry"$'\n'
-          fi
-          MESSAGE+="docker pull ${GHCR_IMAGE}:${VERSION}"$'\n'
-          MESSAGE+="\`\`\`"$'\n'$'\n'
-          MESSAGE+="🔗 *相关链接:*"$'\n'
-          MESSAGE+="• [GitHub Release](https://github.com/${REPO}/releases/tag/${TAG_NAME})"$'\n'
-          if [ -n "$DOCKERHUB_USERNAME" ]; then
-            MESSAGE+="• [Docker Hub](https://hub.docker.com/r/${DOCKER_IMAGE})"$'\n'
-          fi
-          MESSAGE+="• [GitHub Packages](https://github.com/${REPO}/pkgs/container/sub2api)"$'\n'$'\n'
-          MESSAGE+="#Sub2API #Release #${TAG_NAME//./_}"
+          MESSAGE=$(bash "$RUNNER_TEMP/release-tools/release-message.sh")
 
           # 发送消息
           curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
@@ -382,7 +362,7 @@ jobs:
 
   sync-version-file:
     needs: [prepare, release]
-    if: ${{ needs.release.result == 'success' && needs.prepare.outputs.dry_run != 'true' }}
+    if: ${{ needs.release.result == 'success' && needs.prepare.outputs.dry_run != 'true' && needs.prepare.outputs.immutable_only != 'true' && inputs.sync_version_file == true }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

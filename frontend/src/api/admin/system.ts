@@ -18,6 +18,8 @@ export interface VersionInfo {
   release_info?: ReleaseInfo
   cached: boolean
   warning?: string
+  repository?: string
+  update_mode?: 'binary' | 'container' | 'source'
   build_type: string // "source" for manual builds, "release" for CI builds
 }
 

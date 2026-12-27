@@ -1,5 +1,8 @@
 # Sub2API Deployment Files
 
+Organization installations use [Standalone installation and updates](../docs/standalone-installation.md). No released artifact is assumed. Compose requires `SUB2API_IMAGE`; the preparation script requires an exact `SUB2API_SOURCE_REVISION` and a verified canonical image digest before creating files. Keep existing upstream deployments explicit and unchanged. The upstream download examples below intentionally select Wei-Shaw artifacts.
+
+
 This directory contains files for deploying Sub2API on Linux servers and Apple-silicon Macs.
 
 ## Deployment Methods
@@ -48,7 +51,7 @@ See [APPLE_CONTAINER.md](./APPLE_CONTAINER.md) for configuration, upgrades, pers
 
 ---
 
-## Docker Deployment (Recommended)
+## Upstream Docker Deployment
 
 ### Method 1: One-Click Deployment (Recommended)
 
@@ -391,7 +394,7 @@ GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
 
 ---
 
-## Binary Installation
+## Upstream Binary Installation
 
 For production servers using systemd.
 

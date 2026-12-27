@@ -24,6 +24,9 @@ container --version
 
 ## Quick Start
 
+For the organization engine, first follow [Standalone installation](../docs/standalone-installation.md). `init` creates configuration but does not choose a release. Set `SUB2API_IMAGE` to a verified canonical digest before `up`; no current digest is asserted in this document. Preserve existing explicit upstream images. The example below intentionally checks out upstream.
+
+
 ```bash
 git clone https://github.com/Wei-Shaw/sub2api.git
 cd sub2api/deploy
@@ -100,7 +103,10 @@ export SUB2API_ENV_FILE=/absolute/path/to/sub2api.env
 Apple-specific image overrides are available:
 
 ```dotenv
-APPLE_CONTAINER_SUB2API_IMAGE=weishaw/sub2api:latest
+# Organization: copy a verified canonical digest to SUB2API_IMAGE.
+SUB2API_DISTRIBUTION=standalone
+SUB2API_IMAGE=
+APPLE_CONTAINER_SUB2API_IMAGE=
 APPLE_CONTAINER_POSTGRES_IMAGE=postgres:18-alpine
 APPLE_CONTAINER_REDIS_IMAGE=redis:8-alpine
 ```
@@ -160,11 +166,7 @@ The script checks the published `/health` endpoint from macOS before reporting s
 
 ## Web UI Updates
 
-The Web UI uses the same update flow as the Docker deployment: it downloads a release over GitHub, atomically replaces the active executable, and asks the application to restart. Docker supplies the restart policy in a Compose deployment; `apple-container.sh` supplies an equivalent process supervisor inside the Apple application container.
-
-The active executable lives in `sub2api-apple-data` so a later `up`, `restart`, or `up --recreate` does not discard an update downloaded from the Web UI. The script records the configured base image ID alongside it; when `APPLE_CONTAINER_SUB2API_IMAGE` resolves to a different image ID, the image's `/app/sub2api` becomes the new active executable. This keeps explicit image upgrades authoritative while preserving in-place updates across routine application-container recreation.
-
-If GitHub is not reachable directly, set `UPDATE_PROXY_URL` to a proxy address reachable from the Apple container VM. A proxy listening only on the Mac's `127.0.0.1` is not reachable as `127.0.0.1` from inside the VM; use an appropriately restricted host gateway listener instead.
+Container images are managed by their operator. The dashboard reports container update mode and refuses binary replacement or rollback inside a managed container. Select the next verified image digest in `.env`, back up the data, then use `pull` and `up --recreate`. The persistent runtime directory used by earlier installations remains preserved; explicit image changes replace its active executable. Do not treat that legacy directory as a separate update channel.
 
 ## Backup and Upgrade
 
@@ -199,7 +201,7 @@ To restore these backups into an existing stack, first ensure the image versions
 
 # Remove only the app container so a helper can mount its named volume.
 container delete sub2api-apple
-SUB2API_IMAGE=weishaw/sub2api:latest # Match APPLE_CONTAINER_SUB2API_IMAGE in .env.
+SUB2API_IMAGE="<the previously verified image digest from .env>" # Match the selected application image.
 container run --rm --name sub2api-apple-data-restore \
   --entrypoint /bin/sh \
   --volume sub2api-apple-data:/restore \

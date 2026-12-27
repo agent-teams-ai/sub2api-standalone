@@ -42,6 +42,9 @@ export const useAppStore = defineStore('app', () => {
   const latestVersion = ref<string>('')
   const hasUpdate = ref<boolean>(false)
   const buildType = ref<string>('source')
+  const updateMode = ref<NonNullable<VersionInfo['update_mode']>>('source')
+  const updateRepository = ref<string>('agent-teams-ai/sub2api-standalone')
+  const updateWarning = ref<string>('')
   const releaseInfo = ref<ReleaseInfo | null>(null)
 
   // Auto-incrementing ID for toasts
@@ -248,6 +251,9 @@ export const useAppStore = defineStore('app', () => {
         latest_version: latestVersion.value,
         has_update: hasUpdate.value,
         build_type: buildType.value,
+        repository: updateRepository.value,
+        update_mode: updateMode.value,
+        warning: updateWarning.value,
         release_info: releaseInfo.value || undefined,
         cached: true
       }
@@ -265,6 +271,9 @@ export const useAppStore = defineStore('app', () => {
       latestVersion.value = data.latest_version
       hasUpdate.value = data.has_update
       buildType.value = data.build_type || 'source'
+      updateMode.value = data.update_mode || 'source'
+      updateRepository.value = data.repository || 'agent-teams-ai/sub2api-standalone'
+      updateWarning.value = data.warning || ''
       releaseInfo.value = data.release_info || null
       versionLoaded.value = true
       return data
@@ -462,6 +471,9 @@ export const useAppStore = defineStore('app', () => {
     latestVersion,
     hasUpdate,
     buildType,
+    updateMode,
+    updateRepository,
+    updateWarning,
     releaseInfo,
 
     // Computed

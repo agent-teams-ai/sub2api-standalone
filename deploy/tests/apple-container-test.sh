@@ -42,6 +42,12 @@ if "${SCRIPT}" up >/dev/null 2>&1; then
     fail "up accepted an insecure env file"
 fi
 chmod 600 "${ENV_FILE}"
+if missing_image_output="$("${SCRIPT}" up 2>&1)"; then
+    fail "up accepted a missing Standalone image"
+fi
+[[ "${missing_image_output}" == *"No verified Standalone image selected"* ]] || fail "missing image failed for the wrong reason"
+assert_missing "${STATE_DIR}/containers/sub2api-apple"
+printf '\nSUB2API_IMAGE=ghcr.io/agent-teams-ai/sub2api@sha256:%064d\n' 0 >>"${ENV_FILE}"
 
 "${SCRIPT}" up
 assert_exists "${STATE_DIR}/containers/sub2api-apple"
@@ -61,6 +67,30 @@ grep -q '^APPLE_CONTAINER_SUB2API_IMAGE_ID=fake-image-id$' "${STATE_DIR}/env-fil
 [[ ! -s "${STATE_DIR}/network-subnets/sub2api-apple" ]] || \
     fail "up passed a subnet when APPLE_CONTAINER_NETWORK_SUBNET was unset"
 "${SCRIPT}" status >/dev/null
+
+# Invalid replacement input must not stop an already-running stack.
+cp "${ENV_FILE}" "${TEST_ROOT}/valid.env"
+printf '\nSUB2API_IMAGE=ghcr.io/agent-teams-ai/sub2api:latest\n' >>"${ENV_FILE}"
+if invalid_restart_output="$("${SCRIPT}" restart 2>&1)"; then fail "restart accepted an unpinned organization image"; fi
+[[ "${invalid_restart_output}" == *"No verified Standalone image selected"* ]] || fail "restart refused for the wrong reason"
+assert_exists "${STATE_DIR}/running/sub2api-apple"
+assert_exists "${STATE_DIR}/running/sub2api-apple-postgres"
+assert_exists "${STATE_DIR}/running/sub2api-apple-redis"
+cp "${TEST_ROOT}/valid.env" "${ENV_FILE}"
+# Preserve the explicitly selected image forms supported before distribution metadata.
+for upstream_image in \
+    weishaw/sub2api:release \
+    weishaw/sub2api@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+    docker.io/weishaw/sub2api:release \
+    docker.io/weishaw/sub2api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+do
+    sed '/^SUB2API_DISTRIBUTION=/d; /^APPLE_CONTAINER_SUB2API_IMAGE=/d' "${TEST_ROOT}/valid.env" >"${ENV_FILE}"
+    printf 'APPLE_CONTAINER_SUB2API_IMAGE=%s\n' "${upstream_image}" >>"${ENV_FILE}"
+    "${SCRIPT}" up >/dev/null
+    grep -Fxq SUB2API_DISTRIBUTION=upstream "${STATE_DIR}/env-files/sub2api-apple" || fail "lost explicit upstream source: ${upstream_image}"
+    grep -Fxq "${upstream_image}" "${STATE_DIR}/create-arguments/sub2api-apple" || fail "changed explicit upstream image"
+done
+cp "${TEST_ROOT}/valid.env" "${ENV_FILE}"
 
 "${SCRIPT}" up --recreate
 assert_exists "${STATE_DIR}/running/sub2api-apple"
