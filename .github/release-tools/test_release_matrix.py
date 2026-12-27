@@ -124,7 +124,7 @@ class ReleaseMatrixTest(unittest.TestCase):
     def test_workflow_captures_nonhidden_template_bytes_for_artifact_transport(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
         preserve = next(step for step in workflow['jobs']['prepare']['steps']
-                        if step.get('name') == 'Preserve tooling for releases of older tags')
+                        if step.get('name') == 'Capture release tooling')
         tools = Path('.github/release-tools')
         tools.mkdir(parents=True)
         (tools / 'tool.txt').write_text('fixture')
@@ -218,6 +218,65 @@ class ReleaseMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires a full source SHA'):
             release.verify_binary_version(args)
 
+    def docker_version_fixture(self, failure=None, remaining=False):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            phase = argv[1]
+            if phase == failure:
+                if phase in ('start', 'rm'):
+                    raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+                raise subprocess.CalledProcessError(1, argv)
+            if phase == 'start':
+                kwargs['stdout'].write(f'2026/12/26 16:00:00 Sub2API 9.8.7 (commit: {"a" * 40}, built: TEST)\n'.encode())
+            return subprocess.CompletedProcess(argv, 0, stdout=b'container-id\n' if phase == 'container' and remaining else b'')
+
+        return calls, run
+
+    def test_contained_binary_has_only_readonly_binary_mount_and_resource_limits(self):
+        args = self.version_binary('not executed directly')
+        args.container = True
+        calls, docker = self.docker_version_fixture()
+        with patch.object(subprocess, 'run', side_effect=docker):
+            release.verify_binary_version(args)
+        create = calls[0][0]
+        name = create[create.index('--name') + 1]
+        self.assertTrue(name.startswith('sub2api-version-test-'))
+        self.assertEqual(create, ['docker', 'create', '--name', name, '--platform', 'linux/amd64',
+                                 '--user', '65534:65534', '--network', 'none', '--read-only', '--log-driver', 'none',
+                                 '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                                 '--pids-limit', '64', '--memory', '256m', '--memory-swap', '256m', '--cpus', '1',
+                                 '--mount', f'type=bind,src={Path(args.path).resolve()},dst=/sub2api,readonly',
+                                 '--tmpfs', '/data:ro,nosuid,nodev,noexec,size=1m', '--entrypoint', '/sub2api',
+                                 'redis:8.10.2-alpine@sha256:3811787313eba226a2ef38658c6ccb91cd5e110edc89c37767de373120a0e5a0', '--version'])
+        self.assertEqual([argv[:2] for argv, _ in calls], [['docker', 'create'], ['docker', 'start'], ['docker', 'rm'], ['docker', 'container']])
+        self.assertEqual(calls[1][0], ['docker', 'start', '--attach', name])
+        self.assertEqual(calls[2][0], ['docker', 'rm', '--force', '--volumes', name])
+        self.assertEqual(calls[3][0], ['docker', 'container', 'ls', '--all', '--quiet', '--filter', f'name={name}'])
+        self.assertEqual([kwargs['timeout'] for _, kwargs in calls], [60, 10, 20, 10])
+        self.assertTrue(all(kwargs['stdin'] == subprocess.DEVNULL for _, kwargs in calls))
+        import resource
+        with patch.object(resource, 'setrlimit') as limit:
+            calls[1][1]['preexec_fn']()
+            limit.assert_called_once_with(resource.RLIMIT_FSIZE, (8192, 8192))
+
+    def test_contained_binary_always_attempts_cleanup_and_verifies_absence(self):
+        args = self.version_binary('not executed directly')
+        args.container = True
+        for failure in ('create', 'start', 'rm', 'container'):
+            with self.subTest(failure=failure):
+                calls, docker = self.docker_version_fixture(failure=failure)
+                with patch.object(subprocess, 'run', side_effect=docker):
+                    with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                        release.verify_binary_version(args)
+                self.assertEqual(calls[-2][0][1], 'rm')
+                self.assertEqual(calls[-1][0][1:3], ['container', 'ls'])
+        calls, docker = self.docker_version_fixture(remaining=True)
+        with patch.object(subprocess, 'run', side_effect=docker):
+            with self.assertRaisesRegex(ValueError, 'cleanup is not confirmed'):
+                release.verify_binary_version(args)
+
     def collected_executable(self, version='9.8.7', sha='a' * 40):
         args = self.fixture_artifacts(True)
         metadata = f'Sub2API {version} (commit: {sha}, built: 2026-12-26T16:00:00Z)'
@@ -263,9 +322,20 @@ class ReleaseMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not match preparation'):
             release.verify_collected_binary(args)
 
+    def test_collected_binary_container_mode_preserves_archive_binding(self):
+        args, archive, _ = self.collected_executable()
+        args.container = True
+        digest = release.sha256(archive)
+        calls, docker = self.docker_version_fixture()
+        with patch.object(subprocess, 'run', side_effect=docker):
+            release.verify_collected_binary(args)
+        self.assertEqual(release.sha256(archive), digest)
+        self.assertIn('dst=/sub2api,readonly', calls[0][0][calls[0][0].index('--mount') + 1])
+        release.verify(args)
+
     def test_plan_requires_a_tag_for_publication(self):
         args = argparse.Namespace(ref='main', dry_run=False, simple=False, immutable_only=True, notify=False, sync_version_file=False)
-        self.enterContext(patch.dict(os.environ, {'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone'}))
+        self.enterContext(patch.dict(os.environ, {'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone', 'GITHUB_SHA': 'a' * 40}))
         with patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
             with self.assertRaisesRegex(ValueError, 'version tag'):
                 release.plan(args)
@@ -275,8 +345,8 @@ class ReleaseMatrixTest(unittest.TestCase):
                 release.plan(args)
 
     def test_dry_run_plan_resolves_matrix_without_a_new_tag(self):
-        with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs', 'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone'}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
-            release.plan(argparse.Namespace(ref='feature/matrix', dry_run=True, simple=False, immutable_only=True, notify=False, sync_version_file=False))
+        with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs', 'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone', 'GITHUB_SHA': 'a' * 40}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'), patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            release.plan(argparse.Namespace(ref='a' * 40, dry_run=True, simple=False, immutable_only=True, notify=False, sync_version_file=False))
         output = dict(line.split('=', 1) for line in Path('outputs').read_text().splitlines())
         self.assertEqual(output['dry_run'], 'true')
         self.assertEqual(output['immutable_only'], 'true')
@@ -285,6 +355,29 @@ class ReleaseMatrixTest(unittest.TestCase):
         self.assertEqual(output['owner'], 'agent-teams-ai')
         self.assertEqual(output['name'], 'sub2api-standalone')
         self.assertEqual(len(json.loads(output['matrix'])['include']), 5)
+
+    def test_dry_run_refuses_a_different_source_commit(self):
+        args = argparse.Namespace(ref='b' * 40, dry_run=True, simple=False,
+                                  immutable_only=True, notify=False, sync_version_file=False)
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone',
+                                     'GITHUB_SHA': 'a' * 40}), \
+                patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
+            with self.assertRaisesRegex(ValueError, 'full dispatched commit SHA'):
+                release.plan(args)
+
+    def test_plan_refuses_source_outside_or_unavailable_origin_main_history(self):
+        for status, error in ((1, 'outside accepted'), (128, 'could not verify accepted')):
+            with self.subTest(status=status):
+                args = argparse.Namespace(ref='a' * 40, dry_run=True, simple=False,
+                                          immutable_only=True, notify=False, sync_version_file=False)
+                with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone', 'GITHUB_SHA': 'a' * 40}), \
+                        patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'), \
+                        patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], status)) as git:
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.plan(args)
+                    self.assertEqual(git.call_args.args[0], ['git', 'merge-base', '--is-ancestor', 'a' * 40, 'refs/remotes/origin/main'])
+        self.assertFalse(Path('outputs').exists())
+        self.assertEqual(release.VERSION_FILE.read_text(), '9.8.7\n')
 
     def test_docker_commands_do_not_publish_during_dry_run(self):
         fake_bin = Path('bin')
@@ -383,8 +476,8 @@ class ReleaseMatrixTest(unittest.TestCase):
 
     def test_one_image_reaches_both_release_templates_and_message(self):
         expected_image = 'ghcr.io/agent-teams-ai/sub2api'
-        with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs', 'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone'}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
-            release.plan(argparse.Namespace(ref='feature/matrix', dry_run=True, simple=False, immutable_only=True, notify=False, sync_version_file=False))
+        with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs', 'GITHUB_REPOSITORY': 'agent-teams-ai/sub2api-standalone', 'GITHUB_SHA': 'a' * 40}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'), patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            release.plan(argparse.Namespace(ref='a' * 40, dry_run=True, simple=False, immutable_only=True, notify=False, sync_version_file=False))
         output = dict(line.split('=', 1) for line in Path('outputs').read_text().splitlines())
         for simple in (False, True):
             data = release.config(simple)
@@ -411,6 +504,10 @@ class ReleaseMatrixTest(unittest.TestCase):
         for name in ('notify', 'sync_version_file'):
             self.assertFalse(inputs[name]['default'])
         jobs = workflow['jobs']
+        for name in ('prepare', 'build-frontend', 'build-binaries', 'release'):
+            checkouts = [step for step in jobs[name]['steps']
+                         if step.get('uses', '').startswith('actions/checkout@')]
+            self.assertEqual([step['with']['ref'] for step in checkouts], ['${{ github.sha }}'])
         release_job = jobs['release']
         self.assertFalse(any('verify-binary-version' in step.get('run', '') or 'verify-collected-binary' in step.get('run', '')
                              for step in release_job['steps']))
@@ -429,7 +526,7 @@ class ReleaseMatrixTest(unittest.TestCase):
         self.assertLess(collect, verification)
         self.assertLess(verification, upload)
         self.assertEqual(build_steps[verification]['if'], "${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}")
-        self.assertIn('verify-collected-binary --input matrix-output --sha "$RELEASE_SHA" --version "$RELEASE_VERSION"', build_steps[verification]['run'])
+        self.assertIn('verify-collected-binary --input matrix-output --sha "$RELEASE_SHA" --version "$RELEASE_VERSION" --container', build_steps[verification]['run'])
         self.assertEqual(release_job['env']['RELEASE_IMAGE'], '${{ needs.prepare.outputs.image }}')
         notification = next(step for step in release_job['steps'] if step.get('name') == 'Send Telegram Notification')
         self.assertIn("env.DRY_RUN != 'true'", notification['if'])
